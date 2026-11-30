@@ -199,9 +199,54 @@ class CacheAndMirrorHealthTest {
             VideoCacheManager.calculateVideoCacheMaxBytes(2L * 1024L * 1024L * 1024L)
         )
         assertEquals(
-            1024L * 1024L * 1024L,
+            2L * 1024L * 1024L * 1024L,
             VideoCacheManager.calculateVideoCacheMaxBytes(6L * 1024L * 1024L * 1024L)
         )
+    }
+
+    @Test
+    fun `mirrorHealthTracker clears transient cooldowns on route change while keeping stub markers`() {
+        assertEquals(90_000L, MirrorHealthTracker.FAILURE_COOLDOWN_MS)
+        val tracker = MirrorHealthTracker(clockMs = { 10_000L })
+        val failedMirror = "https://f1.animeheaven.me/video.mp4"
+        val stubMirror = "https://stub.animeheaven.me/video.mp4"
+        val healthyMirror = "https://h1.animeheaven.me/video.mp4"
+
+        tracker.recordFailure(failedMirror)
+        tracker.recordProbeSuccess(stubMirror, latencyMs = 10L, contentLength = 50_000L)
+        tracker.recordProbeSuccess(healthyMirror, latencyMs = 150L, contentLength = 150_000_000L)
+
+        // Before clearing cooldowns, failedMirror is demoted below stub and healthy
+        assertEquals(listOf(healthyMirror, stubMirror, failedMirror), tracker.rankMirrors(listOf(failedMirror, stubMirror, healthyMirror)))
+
+        // Clearing transient cooldowns restores failedMirror above stubMirror, while stubMirror remains demoted!
+        tracker.clearTransientCooldowns()
+        val rankedAfterClear = tracker.rankMirrors(listOf(failedMirror, stubMirror, healthyMirror))
+        assertEquals(stubMirror, rankedAfterClear.last())
+        assertTrue(rankedAfterClear.indexOf(failedMirror) < rankedAfterClear.indexOf(stubMirror))
+    }
+
+    @Test
+    fun `streamingChunkBooster uses 1 MB chunks and zero-copy readExactlyInto validates exact length`() {
+        assertEquals(1024L * 1024L, StreamingChunkBooster.CHUNK_SIZE_BYTES)
+        val payload = ByteArray(1024) { (it % 127).toByte() }
+        val buffer = ByteArray(2048)
+        val src = okio.Buffer().write(payload)
+        val read = StreamingChunkBooster.readExactlyInto(src, buffer, payload.size)
+        assertEquals(payload.size, read)
+        for (i in payload.indices) {
+            assertEquals(payload[i], buffer[i])
+        }
+
+        // Short body must throw IOException
+        val shortSrc = okio.Buffer().write(ByteArray(100))
+        var threw = false
+        try {
+            StreamingChunkBooster.readExactlyInto(shortSrc, buffer, 256)
+        } catch (_: java.io.IOException) {
+            threw = true
+        }
+        assertTrue(threw)
     }
 
     @Test

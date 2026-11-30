@@ -18,6 +18,7 @@ import me.animeheaven.android.data.cache.ImageTargetSize
 import me.animeheaven.android.data.local.AppSettingsStore
 import me.animeheaven.android.data.model.AnimeCard
 import me.animeheaven.android.data.model.FeedViewMode
+import me.animeheaven.android.data.network.NetworkPolicy
 import me.animeheaven.android.data.repository.AnimeHeavenRepository
 import me.animeheaven.android.data.repository.CachedResource
 
@@ -56,7 +57,8 @@ class CatalogViewModel(
     val kind: CatalogKind,
     val param: String,
     initialTitle: String,
-    private val preloader: AnimePreloader? = null
+    private val preloader: AnimePreloader? = null,
+    private val networkPolicy: NetworkPolicy? = null
 ) : ViewModel() {
 
     private val baseState = MutableStateFlow(
@@ -102,6 +104,18 @@ class CatalogViewModel(
         if (repository.seasonHeader.value == null) {
             viewModelScope.launch {
                 runCatching { repository.getHomeFeed(forceRefresh = false) }
+            }
+        }
+        networkPolicy?.let { policy ->
+            viewModelScope.launch {
+                policy.transitions.collect { transition ->
+                    if (transition.snapshot.isOnline && (transition.cameOnline || transition.routeChanged)) {
+                        val cur = baseState.value
+                        if (cur.errorMessage != null || cur.items.isEmpty()) {
+                            load(forceRefresh = true)
+                        }
+                    }
+                }
             }
         }
         load(forceRefresh = false)

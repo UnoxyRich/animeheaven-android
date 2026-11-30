@@ -8,6 +8,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.lang.reflect.Proxy
 import me.animeheaven.android.data.model.PreloadMode
+import me.animeheaven.android.data.model.VideoCacheLimit
 import me.animeheaven.android.data.network.resolvePreloadMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -209,12 +210,72 @@ class ZeroBufferCacheTest {
     }
 
     @Test
-    fun `videoCacheManager scales tiered disk budget up to 2 GB and respects quarter cap`() {
+    fun `videoCacheManager scales tiered disk budget up to 4 GB, avoids self-shrinking, and respects headroom`() {
         val gb = 1024L * 1024L * 1024L
-        assertEquals(512L * 1024L * 1024L, VideoCacheManager.calculateVideoCacheMaxBytes(2L * gb))
-        assertEquals(1L * gb, VideoCacheManager.calculateVideoCacheMaxBytes(6L * gb))
-        assertEquals(2L * gb, VideoCacheManager.calculateVideoCacheMaxBytes(16L * gb))
-        assertEquals(256L * 1024L * 1024L, VideoCacheManager.calculateVideoCacheMaxBytes(1L * gb))
+        val mb = 1024L * 1024L
+
+        // AUTO tiers (1.5 GB mobile OS headroom)
+        assertEquals(4L * gb, VideoCacheManager.calculateVideoCacheMaxBytes(30L * gb))
+        assertEquals(3L * gb, VideoCacheManager.calculateVideoCacheMaxBytes(12L * gb))
+        assertEquals(2L * gb, VideoCacheManager.calculateVideoCacheMaxBytes(6L * gb))
+        assertEquals(512L * mb, VideoCacheManager.calculateVideoCacheMaxBytes(2L * gb))
+        assertEquals(512L * mb, VideoCacheManager.calculateVideoCacheMaxBytes(1L * gb))
+
+        // Self-shrinking cache cap regression: filling 2 GB of cache must NOT shrink cap on next launch
+        val beforeFill = VideoCacheManager.calculateVideoCacheMaxBytes(
+            usableSpaceBytes = 6L * gb,
+            existingCacheBytes = 0L,
+            limit = VideoCacheLimit.AUTO
+        )
+        val afterFill = VideoCacheManager.calculateVideoCacheMaxBytes(
+            usableSpaceBytes = 4L * gb,
+            existingCacheBytes = 2L * gb,
+            limit = VideoCacheLimit.AUTO
+        )
+        assertEquals(2L * gb, beforeFill)
+        assertEquals(beforeFill, afterFill)
+
+        // Explicit 2/4/8 GB limits respect 1.5 GB OS headroom safety floor
+        assertEquals(8L * gb, VideoCacheManager.calculateVideoCacheMaxBytes(15L * gb, 0L, VideoCacheLimit.GB_8))
+        assertEquals(
+            3584L * mb, // 5 GB - 1.5 GB headroom = 3.5 GB
+            VideoCacheManager.calculateVideoCacheMaxBytes(5L * gb, 0L, VideoCacheLimit.GB_8)
+        )
+        assertEquals(4L * gb, VideoCacheManager.calculateVideoCacheMaxBytes(10L * gb, 0L, VideoCacheLimit.GB_4))
+        assertEquals(2L * gb, VideoCacheManager.calculateVideoCacheMaxBytes(6L * gb, 0L, VideoCacheLimit.GB_2))
+    }
+
+    @Test
+    fun `pinnedPriorityCacheEvictor supports live updateMaxBytes and evicts cleanly past 4096 spans`() {
+        val mb = 1024L * 1024L
+        val evictor = PinnedPriorityCacheEvictor(maxBytes = 6_000L * mb)
+        val removed = mutableListOf<CacheSpan>()
+        lateinit var fakeCache: Cache
+        fakeCache = Proxy.newProxyInstance(
+            Cache::class.java.classLoader,
+            arrayOf(Cache::class.java)
+        ) { _, method, args ->
+            if (method.name == "removeSpan" && args != null && args.isNotEmpty()) {
+                val span = args[0] as CacheSpan
+                removed.add(span)
+                evictor.onSpanRemoved(fakeCache, span)
+            }
+            null
+        } as Cache
+
+        // Populate 5,000 spans (exceeds legacy 4,096 hard cap) across multiple episodes
+        for (i in 0 until 5_000) {
+            val epKey = "ep:ep${i / 250}:250000000"
+            evictor.onSpanAdded(fakeCache, CacheSpan(epKey, (i % 250) * mb, mb, (i + 1).toLong(), null))
+        }
+        assertEquals(5_000L * mb, evictor.totalTrackedBytes)
+        assertTrue(removed.isEmpty())
+
+        // Live shrink from 6 GB down to 500 MB -> must evict all 4,500 excess spans cleanly!
+        evictor.updateMaxBytes(fakeCache, 500L * mb)
+        assertEquals(500L * mb, evictor.maxCacheBytes)
+        assertEquals(4_500, removed.size)
+        assertEquals(500L * mb, evictor.totalTrackedBytes)
     }
 
     @Test

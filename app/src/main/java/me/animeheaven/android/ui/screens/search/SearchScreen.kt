@@ -360,7 +360,7 @@ fun SearchScreen(
                 state.errorMessage != null -> {
                     AhErrorBox(
                         errorMessage = state.errorMessage ?: "Search error",
-                        onRetry = viewModel::submitFullSearch
+                        onRetry = viewModel::retryLastSearch
                     )
                 }
                 state.isFullSearchMode -> {

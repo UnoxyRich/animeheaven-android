@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.update
 import me.animeheaven.android.data.model.AhThemeId
 import me.animeheaven.android.data.model.FeedViewMode
 import me.animeheaven.android.data.model.PreloadMode
+import me.animeheaven.android.data.model.VideoCacheLimit
 
 @Immutable
 data class AppSettings(
@@ -21,7 +22,9 @@ data class AppSettings(
     val doubleTapSeekSeconds: Int = 10,
     val autoLandscapePlayer: Boolean = true,
     val preloadMode: PreloadMode = PreloadMode.AGGRESSIVE,
-    val multilingualSearchEnabled: Boolean = true
+    val multilingualSearchEnabled: Boolean = true,
+    val videoCacheLimit: VideoCacheLimit = VideoCacheLimit.AUTO,
+    val allowLargeCellularBuffer: Boolean = false
 )
 
 class AppSettingsStore(context: Context) {
@@ -44,6 +47,8 @@ class AppSettingsStore(context: Context) {
         val autoLandscapePlayer = prefs.getBoolean(KEY_AUTO_LANDSCAPE_PLAYER, true)
         val preloadName = prefs.getString(KEY_PRELOAD_MODE, PreloadMode.AGGRESSIVE.name)
         val multilingualSearchEnabled = prefs.getBoolean(KEY_MULTILINGUAL_SEARCH, true)
+        val videoCacheLimitName = prefs.getString(KEY_VIDEO_CACHE_LIMIT, VideoCacheLimit.AUTO.name)
+        val allowLargeCellularBuffer = prefs.getBoolean(KEY_ALLOW_LARGE_CELLULAR_BUFFER, false)
 
         val viewMode = runCatching {
             FeedViewMode.valueOf(viewModeName ?: FeedViewMode.LIST.name)
@@ -52,6 +57,10 @@ class AppSettingsStore(context: Context) {
         val preloadMode = runCatching {
             PreloadMode.valueOf(preloadName ?: PreloadMode.AGGRESSIVE.name)
         }.getOrDefault(PreloadMode.AGGRESSIVE)
+
+        val videoCacheLimit = runCatching {
+            VideoCacheLimit.valueOf(videoCacheLimitName ?: VideoCacheLimit.AUTO.name)
+        }.getOrDefault(VideoCacheLimit.AUTO)
 
         return AppSettings(
             themeId = AhThemeId.fromCssKey(themeKey),
@@ -62,7 +71,9 @@ class AppSettingsStore(context: Context) {
             doubleTapSeekSeconds = doubleTapSeekSeconds,
             autoLandscapePlayer = autoLandscapePlayer,
             preloadMode = preloadMode,
-            multilingualSearchEnabled = multilingualSearchEnabled
+            multilingualSearchEnabled = multilingualSearchEnabled,
+            videoCacheLimit = videoCacheLimit,
+            allowLargeCellularBuffer = allowLargeCellularBuffer
         )
     }
 
@@ -113,6 +124,16 @@ class AppSettingsStore(context: Context) {
         _settings.update { it.copy(multilingualSearchEnabled = enabled) }
     }
 
+    fun setVideoCacheLimit(limit: VideoCacheLimit) {
+        prefs.edit().putString(KEY_VIDEO_CACHE_LIMIT, limit.name).apply()
+        _settings.update { it.copy(videoCacheLimit = limit) }
+    }
+
+    fun setAllowLargeCellularBuffer(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ALLOW_LARGE_CELLULAR_BUFFER, enabled).apply()
+        _settings.update { it.copy(allowLargeCellularBuffer = enabled) }
+    }
+
     companion object {
         private const val PREFS_NAME = "animeheaven_android_settings"
         private const val KEY_THEME = "theme_css_key"
@@ -124,5 +145,7 @@ class AppSettingsStore(context: Context) {
         private const val KEY_AUTO_LANDSCAPE_PLAYER = "auto_landscape_player"
         private const val KEY_PRELOAD_MODE = "preload_mode"
         private const val KEY_MULTILINGUAL_SEARCH = "multilingual_search_enabled"
+        private const val KEY_VIDEO_CACHE_LIMIT = "video_cache_limit"
+        private const val KEY_ALLOW_LARGE_CELLULAR_BUFFER = "allow_large_cellular_buffer"
     }
 }

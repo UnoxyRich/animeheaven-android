@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.graphics.Rect
 import android.media.AudioManager
+import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -18,7 +19,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
@@ -36,6 +38,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -75,10 +78,13 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -88,6 +94,7 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -105,8 +112,10 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import me.animeheaven.android.MainActivity
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -186,6 +195,9 @@ fun PlayerScreen(
 
     var hudVisible by remember { mutableStateOf(true) }
     var hudInteractionNonce by remember { mutableIntStateOf(0) }
+    var isScrubbing by remember { mutableStateOf(false) }
+    var seekSettleState by remember { mutableStateOf(SeekSettleState()) }
+    var seekAccumDeltaMs by remember { mutableLongStateOf(0L) }
     var isLocked by rememberSaveable { mutableStateOf(false) }
     var showUnlockHintNonce by remember { mutableIntStateOf(0) }
 
@@ -210,6 +222,7 @@ fun PlayerScreen(
     val latestIsBuffering by rememberUpdatedState(isBuffering)
     val latestIsInPip by rememberUpdatedState(isInPipMode)
     val latestIsLocked by rememberUpdatedState(isLocked)
+    val latestIsScrubbing by rememberUpdatedState(isScrubbing)
 
     val audioManager = remember(context) {
         context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -233,21 +246,59 @@ fun PlayerScreen(
             .build()
             .apply {
                 pauseAtEndOfMediaItems = true
+                setSeekParameters(SeekParameters.CLOSEST_SYNC)
                 setPreloadConfiguration(ExoPlayer.PreloadConfiguration(15_000_000L))
             }
     }
-    var resumeOnStart by remember(exoPlayer) { mutableStateOf(false) }
+    var wasPlayingBeforeStop by remember(exoPlayer) { mutableStateOf(false) }
+    var stoppedAtMs by remember(exoPlayer) { mutableLongStateOf(0L) }
+    var networkGenAtStop by remember(exoPlayer) { mutableLongStateOf(viewModel.currentNetworkGeneration()) }
+    var lastLoadedReloadNonce by remember(exoPlayer) { mutableIntStateOf(-1) }
 
     var showBufferingSpinner by remember { mutableStateOf(state.isLoading && !state.isDiskCacheWarm) }
-    LaunchedEffect(state.isLoading, isBuffering, state.errorMessage, state.isDiskCacheWarm) {
-        val rawBusy = state.errorMessage == null && (state.isLoading || isBuffering)
+    LaunchedEffect(state.isLoading, isBuffering, state.isReconnecting, state.errorMessage, state.isDiskCacheWarm) {
+        val rawBusy = state.errorMessage == null && (state.isLoading || isBuffering || state.isReconnecting)
         if (!rawBusy) {
             showBufferingSpinner = false
-        } else if (state.isDiskCacheWarm && !state.isLoading) {
+        } else if (state.isDiskCacheWarm && !state.isLoading && !state.isReconnecting) {
             delay(220L)
             showBufferingSpinner = true
         } else {
             showBufferingSpinner = true
+        }
+    }
+
+    fun commitSeek(targetMs: Long) {
+        val dur = exoPlayer.duration.coerceAtLeast(progressState.durationMs)
+        val clamped = targetMs.coerceAtLeast(0L).let {
+            if (dur > 0L) it.coerceAtMost(dur) else it
+        }
+        seekSettleState = SeekScrubLogic.beginSeek(clamped, SystemClock.elapsedRealtime())
+        progressState.positionMs = clamped
+        exoPlayer.seekTo(clamped)
+        viewModel.updateBoosterProgress(clamped, dur, clamped)
+    }
+
+    fun togglePlayPause() {
+        if (exoPlayer.isPlaying || exoPlayer.playWhenReady) {
+            exoPlayer.pause()
+        } else {
+            if (exoPlayer.playbackState == Player.STATE_IDLE || exoPlayer.playerError != null) {
+                exoPlayer.prepare()
+            }
+            val snap = latestState
+            val url = snap.mirrorState.currentUrl
+            if (url != null && snap.errorMessage == null) {
+                val curPos = seekSettleState.pendingTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+                val curDur = exoPlayer.duration.coerceAtLeast(progressState.durationMs)
+                viewModel.ensureStreamingBoostRunning(
+                    activeUrl = url,
+                    activeCacheKey = snap.activeCacheKey ?: url,
+                    initialPositionMs = curPos,
+                    initialDurationMs = curDur
+                )
+            }
+            exoPlayer.play()
         }
     }
 
@@ -264,10 +315,27 @@ fun PlayerScreen(
             wantsPlayback, pipSource) { command ->
             if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@updatePlayerPip
             when (command) {
-                "toggle" -> if (exoPlayer.playWhenReady) exoPlayer.pause() else exoPlayer.play()
-                "back" -> exoPlayer.seekTo((exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L))
-                "forward" -> exoPlayer.seekTo((exoPlayer.currentPosition + 10_000L)
-                    .coerceAtMost(exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE))
+                "toggle" -> togglePlayPause()
+                "back" -> {
+                    val dur = exoPlayer.duration.coerceAtLeast(progressState.durationMs)
+                    val target = SeekScrubLogic.accumulateSeekTarget(
+                        basePositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                        pendingTargetMs = seekSettleState.pendingTargetMs,
+                        deltaMs = -10_000L,
+                        durationMs = dur
+                    )
+                    commitSeek(target)
+                }
+                "forward" -> {
+                    val dur = exoPlayer.duration.coerceAtLeast(progressState.durationMs)
+                    val target = SeekScrubLogic.accumulateSeekTarget(
+                        basePositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                        pendingTargetMs = seekSettleState.pendingTargetMs,
+                        deltaMs = 10_000L,
+                        durationMs = dur
+                    )
+                    commitSeek(target)
+                }
             }
         }
     }
@@ -317,8 +385,11 @@ fun PlayerScreen(
     fun saveCurrentProgress() {
         val item = exoPlayer.currentMediaItem ?: return
         if (item.mediaId != latestState.stream?.episodeKey) return
-        viewModel.persistProgress(exoPlayer.currentPosition.coerceAtLeast(0L),
-            exoPlayer.duration.coerceAtLeast(progressState.durationMs))
+        val pos = seekSettleState.pendingTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+        viewModel.persistProgress(
+            pos,
+            exoPlayer.duration.coerceAtLeast(progressState.durationMs)
+        )
     }
 
     fun handleEpisodeEnded() {
@@ -411,7 +482,14 @@ fun PlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                viewModel.onMirrorPlaybackError(exoPlayer.currentPosition.coerceAtLeast(0L))
+                val httpCause = findHttpStatusException(error)
+                val isExpiredToken = httpCause != null && httpCause.responseCode in setOf(401, 403, 410)
+                val pos = seekSettleState.pendingTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+                viewModel.onMirrorPlaybackError(
+                    currentPositionMs = pos,
+                    errorCode = error.errorCode,
+                    isHttpAuthOrExpired = isExpiredToken
+                )
             }
 
             override fun onPositionDiscontinuity(
@@ -419,9 +497,11 @@ fun PlayerScreen(
                 newPosition: Player.PositionInfo,
                 reason: Int
             ) {
+                val newPos = newPosition.positionMs.coerceAtLeast(0L)
+                seekSettleState = SeekScrubLogic.onPositionDiscontinuity(seekSettleState, newPos)
                 val curDur = exoPlayer.duration.coerceAtLeast(progressState.durationMs)
                 viewModel.updateBoosterProgress(
-                    newPosition.positionMs.coerceAtLeast(0L),
+                    newPos,
                     curDur
                 )
             }
@@ -437,22 +517,76 @@ fun PlayerScreen(
 
     DisposableEffect(lifecycleOwner, exoPlayer) {
         val lifecycleObserver = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                resumeOnStart = exoPlayer.playWhenReady
-                viewModel.stopStreamingBoost()
-                saveCurrentProgress()
-                exoPlayer.pause()
-            } else if (event == Lifecycle.Event.ON_START && resumeOnStart) {
-                resumeOnStart = false
-                val snapshot = latestState
-                val url = snapshot.mirrorState.currentUrl
-                if (url != null && snapshot.errorMessage == null &&
-                    exoPlayer.currentMediaItem?.mediaId == snapshot.stream?.episodeKey
-                ) {
-                    exoPlayer.play()
-                    viewModel.startStreamingBoost(url, snapshot.activeCacheKey ?: url,
-                        exoPlayer.currentPosition, exoPlayer.duration)
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    if (latestIsInPip) return@LifecycleEventObserver
+                    wasPlayingBeforeStop = exoPlayer.playWhenReady
+                    stoppedAtMs = System.currentTimeMillis()
+                    networkGenAtStop = viewModel.currentNetworkGeneration()
+                    viewModel.stopStreamingBoost()
+                    saveCurrentProgress()
+                    exoPlayer.pause()
                 }
+                Lifecycle.Event.ON_START -> {
+                    val elapsedBgMs = if (stoppedAtMs > 0L) {
+                        (System.currentTimeMillis() - stoppedAtMs).coerceAtLeast(0L)
+                    } else {
+                        0L
+                    }
+                    val routeChanged = viewModel.currentNetworkGeneration() != networkGenAtStop
+                    val shouldResume = wasPlayingBeforeStop
+                    wasPlayingBeforeStop = false
+                    stoppedAtMs = 0L
+
+                    val snapshot = latestState
+                    val url = snapshot.mirrorState.currentUrl
+                    val curPos = (seekSettleState.pendingTargetMs ?: exoPlayer.currentPosition)
+                        .coerceAtLeast(0L)
+                    val curDur = exoPlayer.duration.coerceAtLeast(progressState.durationMs)
+
+                    if (url != null &&
+                        snapshot.errorMessage == null &&
+                        !snapshot.isReconnecting &&
+                        exoPlayer.currentMediaItem?.mediaId == snapshot.stream?.episodeKey
+                    ) {
+                        if (exoPlayer.playbackState == Player.STATE_IDLE || exoPlayer.playerError != null) {
+                            exoPlayer.prepare()
+                        }
+                        // Always restart StreamingChunkBooster on foreground return (even when paused)
+                        viewModel.startStreamingBoost(
+                            activeUrl = url,
+                            activeCacheKey = snapshot.activeCacheKey ?: url,
+                            initialPositionMs = curPos,
+                            initialDurationMs = curDur
+                        )
+                        if (shouldResume) {
+                            exoPlayer.play()
+                        }
+                    }
+
+                    if (routeChanged ||
+                        elapsedBgMs >= PlayerViewModel.LONG_BACKGROUND_REFRESH_MS ||
+                        snapshot.isReconnecting ||
+                        exoPlayer.playerError != null
+                    ) {
+                        viewModel.recoverOnForegroundReturn(
+                            currentPositionMs = curPos,
+                            routeChangedWhileStopped = routeChanged,
+                            elapsedBgMs = elapsedBgMs
+                        )
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (!latestIsInPip) {
+                        activity?.window?.let { window ->
+                            val controller = WindowCompat.getInsetsController(window, view)
+                            controller.systemBarsBehavior =
+                                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                            controller.hide(WindowInsetsCompat.Type.systemBars())
+                        }
+                    }
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
@@ -464,18 +598,33 @@ fun PlayerScreen(
     val activeUrl = state.mirrorState.currentUrl
     val activeCacheKey = state.activeCacheKey ?: activeUrl
     val episodeKey = state.stream?.episodeKey
-    LaunchedEffect(exoPlayer, lifecycleOwner, activeUrl, episodeKey, state.errorMessage) {
-        if (state.errorMessage != null || activeUrl.isNullOrBlank() || activeCacheKey.isNullOrBlank() || episodeKey == null) {
+    LaunchedEffect(exoPlayer, lifecycleOwner, activeUrl, episodeKey, state.errorMessage, state.reloadNonce) {
+        if (state.errorMessage != null) {
+            seekSettleState = SeekSettleState()
             exoPlayer.pause()
             exoPlayer.clearMediaItems()
+        } else if (activeUrl.isNullOrBlank() || activeCacheKey.isNullOrBlank() || episodeKey == null) {
+            // While reconnecting without an active item yet, avoid wiping intact player state
+            if (!state.isReconnecting) {
+                seekSettleState = SeekSettleState()
+                exoPlayer.pause()
+                exoPlayer.clearMediaItems()
+            }
         } else {
             videoCacheManager.cancelPreloadsExcept(setOfNotNull(episodeKey, state.stream?.nextEpisodeKey))
             val currentItem = exoPlayer.currentMediaItem
-            if (currentItem?.mediaId == episodeKey &&
-                currentItem.localConfiguration?.uri?.toString() == activeUrl
+            val forcedReload = state.reloadNonce != lastLoadedReloadNonce && lastLoadedReloadNonce != -1
+            if (!forcedReload &&
+                currentItem?.mediaId == episodeKey &&
+                currentItem.localConfiguration?.uri?.toString() == activeUrl &&
+                exoPlayer.playbackState != Player.STATE_IDLE &&
+                exoPlayer.playerError == null
             ) {
+                lastLoadedReloadNonce = state.reloadNonce
                 return@LaunchedEffect
             }
+            lastLoadedReloadNonce = state.reloadNonce
+            seekSettleState = SeekSettleState()
             showUpNextOverlay = false
             activeSkipSegment = null
             isBuffering = true
@@ -503,7 +652,7 @@ fun PlayerScreen(
             exoPlayer.setPlaybackSpeed(playbackSpeed)
             val started = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
             exoPlayer.playWhenReady = started
-            resumeOnStart = !started
+            wasPlayingBeforeStop = !started
             if (started) viewModel.startStreamingBoost(
                 activeUrl = activeUrl,
                 activeCacheKey = activeCacheKey,
@@ -522,7 +671,8 @@ fun PlayerScreen(
         if (exoPlayer.currentMediaItem?.mediaId != curKey) return@LaunchedEffect
         val nextIndex = exoPlayer.currentMediaItemIndex + 1
         if (nextIndex < exoPlayer.mediaItemCount &&
-            exoPlayer.getMediaItemAt(nextIndex).mediaId == preparedNext.episodeKey
+            exoPlayer.getMediaItemAt(nextIndex).mediaId == preparedNext.episodeKey &&
+            exoPlayer.getMediaItemAt(nextIndex).localConfiguration?.uri?.toString() == nextUrl
         ) {
             return@LaunchedEffect
         }
@@ -537,88 +687,111 @@ fun PlayerScreen(
         exoPlayer.addMediaItem(nextIndex, nextMediaItem)
     }
 
-    // 500ms playback polling loop (0 root recompositions when HUD is hidden)
-    LaunchedEffect(exoPlayer, episodeKey) {
+    // 500ms playback polling loop paused automatically while backgrounded (active during PiP)
+    LaunchedEffect(exoPlayer, episodeKey, lifecycleOwner) {
         var tick = 0
         var continuousBufferingMs = 0L
-        while (true) {
-            delay(500L)
-            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-            val dur = exoPlayer.duration
-            val resolvedDur = if (dur > 0L) dur else progressState.durationMs
-            val buf = exoPlayer.bufferedPosition.coerceAtLeast(0L)
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                delay(500L)
+                val rawPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val dur = exoPlayer.duration
+                val resolvedDur = if (dur > 0L) dur else progressState.durationMs
+                val buf = exoPlayer.bufferedPosition.coerceAtLeast(0L)
 
-            progressState.positionMs = pos
-            if (dur > 0L) progressState.durationMs = dur
-            progressState.bufferedMs = buf
-
-            viewModel.updateBoosterProgress(pos, resolvedDur, buf)
-            val playingNow = exoPlayer.isPlaying
-            if (playingNow && (buf - pos) >= 15_000L) {
-                viewModel.onPlaybackHealthyBufferAhead()
-            }
-            if (latestIsBuffering && exoPlayer.playWhenReady && !latestShowUpNext && (buf - pos) < 1_500L) {
-                continuousBufferingMs += 500L
-                if (continuousBufferingMs >= 15_000L) {
-                    continuousBufferingMs = 0L
-                    viewModel.onBufferingStallDetected(pos)
+                val (displayPos, nextSettle) = SeekScrubLogic.resolveDisplayedPosition(
+                    state = seekSettleState,
+                    exoPositionMs = rawPos,
+                    isScrubbing = latestIsScrubbing,
+                    isBuffering = latestIsBuffering,
+                    currentDisplayedMs = progressState.positionMs,
+                    nowElapsedMs = SystemClock.elapsedRealtime()
+                )
+                seekSettleState = nextSettle
+                if (!latestIsScrubbing) {
+                    progressState.positionMs = displayPos
                 }
-            } else {
-                continuousBufferingMs = 0L
-            }
+                if (dur > 0L) progressState.durationMs = dur
+                progressState.bufferedMs = buf
+                val pos = displayPos
 
-            val curSegment = activeSkipSegment
-            if (curSegment != null) {
-                if (latestHudVisible ||
-                    latestShowUpNext ||
-                    latestIsInPip ||
-                    latestIsLocked ||
-                    !SkipPromptLogic.isStillInSegmentWindow(pos, resolvedDur, curSegment)
-                ) {
-                    activeSkipSegment = null
+                if (!latestIsScrubbing) {
+                    viewModel.updateBoosterProgress(pos, resolvedDur, buf)
                 }
-            } else {
-                val curState = latestState
-                val curSettings = latestSettings
-                if (curSettings.skipPromptEnabled &&
-                    curState.skipTimesResolved &&
-                    playingNow &&
-                    !latestHudVisible &&
+                val playingNow = exoPlayer.isPlaying
+                val healthyAhead = (buf - rawPos) >= 25_000L ||
+                    (resolvedDur > 0L && rawPos * 100L >= resolvedDur * 60L)
+                if (playingNow && healthyAhead) {
+                    viewModel.onPlaybackHealthyBufferAhead()
+                }
+                if (latestIsBuffering &&
+                    exoPlayer.playWhenReady &&
                     !latestShowUpNext &&
-                    !latestIsInPip &&
-                    !latestIsLocked &&
-                    resolvedDur > 0L
+                    !latestIsScrubbing &&
+                    (buf - rawPos) < 1_500L
                 ) {
-                    val allowFallbackOp = curState.initialResumePositionMs < FALLBACK_OP_TRIGGER_END_MS
-                    val candidates = SkipPromptLogic.resolveCandidateSegments(
-                        exactSkipTimes = curState.skipTimes,
-                        durationMs = resolvedDur,
-                        skipOpFallbackSeconds = curSettings.skipOpSeconds,
-                        allowFallbackOp = allowFallbackOp
-                    )
-                    val triggered = SkipPromptLogic.findTriggerableSegment(
-                        positionMs = pos,
-                        durationMs = resolvedDur,
-                        segments = candidates,
-                        handledTypes = handledSkipTypes
-                    )
-                    if (triggered != null) {
-                        handledSkipTypes.add(triggered.type)
-                        activeSkipSegment = triggered
+                    continuousBufferingMs += 500L
+                    if (continuousBufferingMs >= 15_000L) {
+                        continuousBufferingMs = 0L
+                        viewModel.onBufferingStallDetected(pos)
+                    }
+                } else {
+                    continuousBufferingMs = 0L
+                }
+
+                val curSegment = activeSkipSegment
+                if (curSegment != null) {
+                    if (latestHudVisible ||
+                        latestShowUpNext ||
+                        latestIsInPip ||
+                        latestIsLocked ||
+                        !SkipPromptLogic.isStillInSegmentWindow(pos, resolvedDur, curSegment)
+                    ) {
+                        activeSkipSegment = null
+                    }
+                } else {
+                    val curState = latestState
+                    val curSettings = latestSettings
+                    if (curSettings.skipPromptEnabled &&
+                        curState.skipTimesResolved &&
+                        playingNow &&
+                        !latestHudVisible &&
+                        !latestShowUpNext &&
+                        !latestIsInPip &&
+                        !latestIsLocked &&
+                        resolvedDur > 0L
+                    ) {
+                        val allowFallbackOp = curState.initialResumePositionMs < FALLBACK_OP_TRIGGER_END_MS
+                        val candidates = SkipPromptLogic.resolveCandidateSegments(
+                            exactSkipTimes = curState.skipTimes,
+                            durationMs = resolvedDur,
+                            skipOpFallbackSeconds = curSettings.skipOpSeconds,
+                            allowFallbackOp = allowFallbackOp
+                        )
+                        val triggered = SkipPromptLogic.findTriggerableSegment(
+                            positionMs = pos,
+                            durationMs = resolvedDur,
+                            segments = candidates,
+                            handledTypes = handledSkipTypes
+                        )
+                        if (triggered != null) {
+                            handledSkipTypes.add(triggered.type)
+                            activeSkipSegment = triggered
+                        }
                     }
                 }
-            }
 
-            tick++
-            if (tick % 30 == 0 && playingNow && resolvedDur > 0L) {
-                viewModel.persistProgress(pos, resolvedDur)
+                tick++
+                if (tick % 30 == 0 && playingNow && !latestIsScrubbing && resolvedDur > 0L) {
+                    viewModel.persistProgress(pos, resolvedDur)
+                }
             }
         }
     }
 
-    // Auto-hide HUD after 4.0s while playing
-    LaunchedEffect(hudVisible, isPlaying, hudInteractionNonce, showUpNextOverlay) {
-        if (hudVisible && isPlaying && !showUpNextOverlay) {
+    // Auto-hide HUD after 4.0s while playing (never hide mid-scrub)
+    LaunchedEffect(hudVisible, isPlaying, isScrubbing, hudInteractionNonce, showUpNextOverlay) {
+        if (hudVisible && isPlaying && !isScrubbing && !showUpNextOverlay) {
             delay(4000L)
             hudVisible = false
         }
@@ -648,6 +821,7 @@ fun PlayerScreen(
         if (seekFeedback != null) {
             delay(1100L)
             seekFeedback = null
+            seekAccumDeltaMs = 0L
         }
     }
 
@@ -662,14 +836,21 @@ fun PlayerScreen(
         }
     }
 
-    fun triggerSeek(deltaMs: Long, label: String) {
+    fun triggerSeek(deltaMs: Long) {
         val dur = exoPlayer.duration.coerceAtLeast(progressState.durationMs)
-        val target = (exoPlayer.currentPosition + deltaMs).coerceAtLeast(0L).let {
-            if (dur > 0L) it.coerceAtMost(dur) else it
+        val target = SeekScrubLogic.accumulateSeekTarget(
+            basePositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+            pendingTargetMs = seekSettleState.pendingTargetMs,
+            deltaMs = deltaMs,
+            durationMs = dur
+        )
+        if ((seekAccumDeltaMs > 0L && deltaMs < 0L) || (seekAccumDeltaMs < 0L && deltaMs > 0L)) {
+            seekAccumDeltaMs = deltaMs
+        } else {
+            seekAccumDeltaMs += deltaMs
         }
-        exoPlayer.seekTo(target)
-        progressState.positionMs = target
-        seekFeedback = label
+        commitSeek(target)
+        seekFeedback = SeekScrubLogic.formatSeekDelta(seekAccumDeltaMs)
         seekFeedbackNonce++
     }
 
@@ -689,19 +870,17 @@ fun PlayerScreen(
                 return
             }
         }
-        val target = action.targetPositionMs.coerceAtLeast(0L).let {
-            if (dur > 0L) it.coerceAtMost(dur) else it
-        }
-        exoPlayer.seekTo(target)
-        progressState.positionMs = target
+        seekAccumDeltaMs = 0L
+        commitSeek(action.targetPositionMs)
         seekFeedback = action.feedbackLabel
         seekFeedbackNonce++
         hudInteractionNonce++
     }
 
     fun exitPlayer() {
+        val pos = seekSettleState.pendingTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
         viewModel.persistProgress(
-            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+            positionMs = pos,
             durationMs = exoPlayer.duration.coerceAtLeast(progressState.durationMs)
         )
         onBack()
@@ -768,10 +947,10 @@ fun PlayerScreen(
                                 val stepSec = latestSettings.doubleTapSeekSeconds
                                 val w = size.width.toFloat().coerceAtLeast(1f)
                                 when {
-                                    offset.x < w * 0.38f -> triggerSeek(-stepSec * 1000L, "-${stepSec}s")
-                                    offset.x > w * 0.62f -> triggerSeek(+stepSec * 1000L, "+${stepSec}s")
+                                    offset.x < w * 0.38f -> triggerSeek(-stepSec * 1000L)
+                                    offset.x > w * 0.62f -> triggerSeek(+stepSec * 1000L)
                                     else -> {
-                                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                        togglePlayPause()
                                         hudVisible = true
                                         hudInteractionNonce++
                                     }
@@ -847,8 +1026,32 @@ fun PlayerScreen(
             )
         }
 
-        // Loading / Buffering Spinner (220ms anti-flicker debounce when disk cache is warm)
-        if (!isInPipMode && showBufferingSpinner) {
+        // Non-Destructive Reconnecting Pill (preserves video frame & buffered state)
+        if (!isInPipMode && state.isReconnecting && state.errorMessage == null) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(AhShape20)
+                    .background(Color(0xDD121212))
+                    .border(1.5.dp, palette.crimson, AhShape20)
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CircularProgressIndicator(
+                    color = palette.crimson,
+                    strokeWidth = 2.5.dp,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = state.statusBanner ?: "Reconnecting…",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        } else if (!isInPipMode && showBufferingSpinner) {
+            // Loading / Buffering Spinner (220ms anti-flicker debounce when disk cache is warm)
             Column(
                 modifier = Modifier.align(Alignment.Center),
                 horizontalAlignment = Alignment.CenterHorizontally
@@ -1103,7 +1306,7 @@ fun PlayerScreen(
                         enabled = true,
                         sizeDp = 46,
                         onClick = {
-                            triggerSeek(-10_000L, "-10s")
+                            triggerSeek(-10_000L)
                             hudInteractionNonce++
                         }
                     )
@@ -1113,7 +1316,7 @@ fun PlayerScreen(
                             .clip(CircleShape)
                             .background(palette.crimson)
                             .clickable {
-                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                togglePlayPause()
                                 hudInteractionNonce++
                             },
                         contentAlignment = Alignment.Center
@@ -1131,7 +1334,7 @@ fun PlayerScreen(
                         enabled = true,
                         sizeDp = 46,
                         onClick = {
-                            triggerSeek(+10_000L, "+10s")
+                            triggerSeek(+10_000L)
                             hudInteractionNonce++
                         }
                     )
@@ -1216,11 +1419,13 @@ fun PlayerScreen(
                         progressState = progressState,
                         accentColor = palette.crimson,
                         secondaryTextColor = HUD_TEXT_SECONDARY,
-                        onScrubStart = { hudInteractionNonce++ },
-                        onScrubCommit = { targetMs ->
-                            exoPlayer.seekTo(targetMs)
-                            progressState.positionMs = targetMs
+                        onScrubbingChanged = { active ->
+                            isScrubbing = active
                             hudInteractionNonce++
+                        },
+                        onScrubCommit = { targetMs ->
+                            seekAccumDeltaMs = 0L
+                            commitSeek(targetMs)
                         }
                     )
                 }
@@ -1327,23 +1532,42 @@ fun PlayerScreen(
     }
 }
 
+@OptIn(UnstableApi::class)
+private fun findHttpStatusException(error: Throwable?): HttpDataSource.InvalidResponseCodeException? {
+    var cur = error
+    var depth = 0
+    while (cur != null && depth < 6) {
+        if (cur is HttpDataSource.InvalidResponseCodeException) return cur
+        cur = cur.cause
+        depth++
+    }
+    return null
+}
+
 @Composable
 private fun PlayerInteractiveSeekSection(
     progressState: PlaybackProgressState,
     accentColor: Color,
     secondaryTextColor: Color,
-    onScrubStart: () -> Unit,
+    onScrubbingChanged: (Boolean) -> Unit,
     onScrubCommit: (Long) -> Unit
 ) {
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
+    var trackWidthPx by remember { mutableIntStateOf(1) }
+    var pillWidthPx by remember { mutableIntStateOf(0) }
 
     val safeDuration = progressState.durationMs.coerceAtLeast(1L)
+    val latestDuration by rememberUpdatedState(safeDuration)
+    val latestOnScrubbingChanged by rememberUpdatedState(onScrubbingChanged)
+    val latestOnScrubCommit by rememberUpdatedState(onScrubCommit)
+
     val displayPosMs = if (isDragging) {
         (dragFraction * safeDuration).toLong()
     } else {
         progressState.positionMs
     }
+    val density = LocalDensity.current
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
@@ -1363,96 +1587,138 @@ private fun PlayerInteractiveSeekSection(
             )
         }
 
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .semantics {
-                    contentDescription = "Playback position"
-                    progressBarRangeInfo = ProgressBarRangeInfo(
-                        (displayPosMs.toFloat() / safeDuration).coerceIn(0f, 1f), 0f..1f
-                    )
-                    setProgress { value ->
-                        if (progressState.durationMs <= 0L) false else {
-                            onScrubCommit((value.coerceIn(0f, 1f) * safeDuration).toLong())
-                            true
-                        }
-                    }
-                }
-                .pointerInput(safeDuration) {
-                    detectTapGestures { offset ->
-                        val frac = (offset.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
-                        onScrubCommit((frac * safeDuration).toLong())
-                    }
-                }
-                .pointerInput(safeDuration) {
-                    detectHorizontalDragGestures(
-                        onDragStart = { startOffset ->
-                            isDragging = true
-                            dragFraction = (startOffset.x / size.width.toFloat().coerceAtLeast(1f))
-                                .coerceIn(0f, 1f)
-                            onScrubStart()
-                        },
-                        onHorizontalDrag = { change, _ ->
-                            change.consume()
-                            dragFraction = (change.position.x / size.width.toFloat().coerceAtLeast(1f))
-                                .coerceIn(0f, 1f)
-                            onScrubStart()
-                        },
-                        onDragEnd = {
-                            val target = (dragFraction * safeDuration).toLong()
-                            isDragging = false
-                            onScrubCommit(target)
-                        },
-                        onDragCancel = {
-                            isDragging = false
-                        }
+        Box(modifier = Modifier.fillMaxWidth()) {
+            if (isDragging) {
+                val thumbPx = with(density) { 9.dp.toPx() }
+                val rawCenterPx = (trackWidthPx * dragFraction).coerceIn(
+                    thumbPx,
+                    (trackWidthPx - thumbPx).coerceAtLeast(thumbPx)
+                )
+                val pillHalf = pillWidthPx / 2f
+                val maxLeft = (trackWidthPx - pillWidthPx).coerceAtLeast(0).toFloat()
+                val pillX = (rawCenterPx - pillHalf).coerceIn(0f, maxLeft).roundToInt()
+                val pillY = with(density) { (-22).dp.roundToPx() }
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(pillX, pillY) }
+                        .onSizeChanged { pillWidthPx = it.width }
+                        .clip(AhShape8)
+                        .background(Color(0xEE141414))
+                        .border(1.dp, accentColor, AhShape8)
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = formatDurationMs(displayPosMs),
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
                     )
                 }
-        ) {
-            val barH = 5.dp.toPx()
-            val topY = (size.height - barH) / 2f
-            val corner = CornerRadius(barH / 2f, barH / 2f)
-            val bufferFrac = (progressState.bufferedMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
-            val progressFrac = if (isDragging) {
-                dragFraction
-            } else {
-                (progressState.positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
             }
 
-            drawRoundRect(
-                color = SEEK_TRACK_BG,
-                topLeft = Offset(0f, topY),
-                size = Size(size.width, barH),
-                cornerRadius = corner
-            )
-            if (bufferFrac > 0f) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .onSizeChanged { if (it.width > 0) trackWidthPx = it.width }
+                    .semantics {
+                        contentDescription = "Playback position"
+                        progressBarRangeInfo = ProgressBarRangeInfo(
+                            (displayPosMs.toFloat() / safeDuration).coerceIn(0f, 1f), 0f..1f
+                        )
+                        setProgress { value ->
+                            if (progressState.durationMs <= 0L) false else {
+                                onScrubCommit((value.coerceIn(0f, 1f) * safeDuration).toLong())
+                                true
+                            }
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            val pointerId = down.id
+                            dragFraction = SeekScrubLogic.fractionForTouchX(down.position.x, size.width.toFloat())
+                            isDragging = true
+                            latestOnScrubbingChanged(true)
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    if (!change.pressed) {
+                                        dragFraction = SeekScrubLogic.fractionForTouchX(
+                                            change.position.x,
+                                            size.width.toFloat()
+                                        )
+                                        change.consume()
+                                        val target = (dragFraction * latestDuration).toLong()
+                                        // Commit synchronously BEFORE clearing isDragging to prevent 1-frame snap-back
+                                        latestOnScrubCommit(target)
+                                        break
+                                    }
+                                    if (change.positionChanged()) {
+                                        dragFraction = SeekScrubLogic.fractionForTouchX(
+                                            change.position.x,
+                                            size.width.toFloat()
+                                        )
+                                        change.consume()
+                                    }
+                                }
+                            } finally {
+                                isDragging = false
+                                latestOnScrubbingChanged(false)
+                            }
+                        }
+                    }
+            ) {
+                val barH = if (isDragging) 7.dp.toPx() else 5.dp.toPx()
+                val topY = (size.height - barH) / 2f
+                val corner = CornerRadius(barH / 2f, barH / 2f)
+                val bufferFrac = (progressState.bufferedMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+                val progressFrac = if (isDragging) {
+                    dragFraction
+                } else {
+                    (progressState.positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+                }
+
                 drawRoundRect(
-                    color = SEEK_BUFFER_COLOR,
+                    color = SEEK_TRACK_BG,
                     topLeft = Offset(0f, topY),
-                    size = Size(size.width * bufferFrac, barH),
+                    size = Size(size.width, barH),
                     cornerRadius = corner
                 )
-            }
-            if (progressFrac > 0f) {
-                drawRoundRect(
+                if (bufferFrac > 0f) {
+                    drawRoundRect(
+                        color = SEEK_BUFFER_COLOR,
+                        topLeft = Offset(0f, topY),
+                        size = Size(size.width * bufferFrac, barH),
+                        cornerRadius = corner
+                    )
+                }
+                if (progressFrac > 0f) {
+                    drawRoundRect(
+                        color = accentColor,
+                        topLeft = Offset(0f, topY),
+                        size = Size(size.width * progressFrac, barH),
+                        cornerRadius = corner
+                    )
+                }
+                val thumbRadius = if (isDragging) 9.dp.toPx() else 7.dp.toPx()
+                val thumbCenterX = (size.width * progressFrac).coerceIn(
+                    thumbRadius,
+                    (size.width - thumbRadius).coerceAtLeast(thumbRadius)
+                )
+                drawCircle(
+                    color = Color.White,
+                    radius = thumbRadius,
+                    center = Offset(thumbCenterX, size.height / 2f)
+                )
+                drawCircle(
                     color = accentColor,
-                    topLeft = Offset(0f, topY),
-                    size = Size(size.width * progressFrac, barH),
-                    cornerRadius = corner
+                    radius = thumbRadius * 0.65f,
+                    center = Offset(thumbCenterX, size.height / 2f)
                 )
             }
-            val thumbRadius = if (isDragging) 9.dp.toPx() else 7.dp.toPx()
-            drawCircle(
-                color = Color.White,
-                radius = thumbRadius,
-                center = Offset(size.width * progressFrac, size.height / 2f)
-            )
-            drawCircle(
-                color = accentColor,
-                radius = thumbRadius * 0.65f,
-                center = Offset(size.width * progressFrac, size.height / 2f)
-            )
         }
     }
 }

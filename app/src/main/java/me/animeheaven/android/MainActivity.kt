@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import me.animeheaven.android.ui.navigation.AppNavGraph
 import me.animeheaven.android.ui.components.LocalArtworkResolver
+import me.animeheaven.android.ui.components.LocalNetworkPolicy
 import me.animeheaven.android.ui.theme.AnimeHeavenTheme
 import me.animeheaven.android.ui.theme.paletteFor
 
@@ -94,7 +95,10 @@ class MainActivity : ComponentActivity() {
             }
 
             AnimeHeavenTheme(themeId = themeId) {
-                CompositionLocalProvider(LocalArtworkResolver provides container.artworkResolver) {
+                CompositionLocalProvider(
+                    LocalArtworkResolver provides container.artworkResolver,
+                    LocalNetworkPolicy provides container.networkPolicy
+                ) {
                     AppNavGraph(
                         container = container,
                         isInPipModeFlow = isInPipMode,

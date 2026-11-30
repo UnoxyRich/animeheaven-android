@@ -14,6 +14,11 @@ import me.animeheaven.android.data.model.AnimeCard
 import me.animeheaven.android.data.model.FastSearchItem
 import me.animeheaven.android.data.model.MultilingualFastSearchResult
 import me.animeheaven.android.data.model.MultilingualFullSearchResult
+import me.animeheaven.android.data.model.PreloadMode
+import me.animeheaven.android.data.network.NetworkPolicy
+import me.animeheaven.android.data.network.NetworkSnapshot
+import me.animeheaven.android.data.network.NetworkTransport
+import java.io.IOException
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -178,5 +183,64 @@ class SearchViewModelTest {
         assertEquals("Frieren: Beyond Journey's End", vm.uiState.value.matchedQuery)
         assertEquals("Match for Frieren: Beyond Journey's End", vm.uiState.value.fullResults.first().title)
         assertEquals(listOf("葬送的芙莉莲"), gateway.recorded)
+    }
+
+    @Test
+    fun `retryLastSearch preserves fast-search mode and auto-recovers when network returns online`() = runTest {
+        var shouldFail = true
+        val gateway = FakeSearchGateway()
+        val flakyGateway = object : SearchGateway by gateway {
+            override suspend fun fastSearchMultilingual(
+                query: String,
+                forcedCandidate: String?
+            ): MultilingualFastSearchResult {
+                if (shouldFail) throw IOException("offline")
+                return gateway.fastSearchMultilingual(query, forcedCandidate)
+            }
+        }
+        val policy = NetworkPolicy(
+            connectivityManager = null,
+            preloadModeProvider = { PreloadMode.AGGRESSIVE },
+            allowLargeCellularBufferProvider = { false },
+            offlineDebounceMs = 0L,
+            initialSnapshotOverride = NetworkSnapshot(
+                isOnline = false,
+                isValidated = false,
+                isMetered = true,
+                isVpn = false,
+                transport = NetworkTransport.NONE,
+                networkHandle = -1L,
+                dnsFingerprint = 0,
+                generation = 0L
+            ),
+            registerCallback = false
+        )
+        val vm = SearchViewModel(gateway = flakyGateway, debounceMillis = 50L, networkPolicy = policy)
+
+        vm.updateQuery("clover")
+        advanceTimeBy(100L)
+        advanceUntilIdle()
+
+        assertFalse(vm.uiState.value.isFullSearchMode)
+        assertEquals("offline", vm.uiState.value.errorMessage)
+        assertTrue(gateway.fullQueries.isEmpty())
+
+        // Network comes back online -> auto-retries in fast-search mode (NOT full search!)
+        shouldFail = false
+        policy.onNetworkUpdatedInternal(
+            networkId = 10L,
+            isValidated = true,
+            isMetered = false,
+            isVpn = false,
+            hasWifi = true,
+            hasEthernet = false,
+            hasCellular = false
+        )
+        advanceUntilIdle()
+
+        assertFalse(vm.uiState.value.isFullSearchMode)
+        assertEquals(null, vm.uiState.value.errorMessage)
+        assertEquals(listOf("clover"), gateway.fastQueries)
+        assertTrue(gateway.fullQueries.isEmpty())
     }
 }

@@ -222,8 +222,8 @@ jobs:
             ~/.android/avd/animeheaven-phone.avd/config.ini
           key: android-avd-phone-v2-${{ runner.os }}-35-x86_64
 
-      - name: Boot Medium Phone Emulator (API 35) & capture walkthrough screenshots
-        timeout-minutes: 14
+      - name: Boot Medium Phone Emulator, run live playback and capture walkthrough screenshots
+        timeout-minutes: 20
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 35

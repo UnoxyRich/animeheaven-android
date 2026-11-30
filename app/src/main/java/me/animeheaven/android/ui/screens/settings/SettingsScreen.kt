@@ -61,6 +61,7 @@ import me.animeheaven.android.data.local.AppSettingsStore
 import me.animeheaven.android.data.model.AhThemeId
 import me.animeheaven.android.data.model.FeedViewMode
 import me.animeheaven.android.data.model.PreloadMode
+import me.animeheaven.android.data.model.VideoCacheLimit
 import me.animeheaven.android.data.repository.AnimeHeavenRepository
 import me.animeheaven.android.ui.components.AhHorizontalPadding
 import me.animeheaven.android.ui.components.AhIcons
@@ -80,6 +81,7 @@ fun SettingsScreen(
     settingsStore: AppSettingsStore,
     repository: AnimeHeavenRepository,
     onGetCacheSummary: suspend () -> String = { "" },
+    onUpdateVideoCacheLimit: suspend (VideoCacheLimit) -> Unit = {},
     onClearAllCaches: suspend () -> Unit = {},
     onBack: () -> Unit
 ) {
@@ -457,6 +459,17 @@ fun SettingsScreen(
                                     fontSize = 12.sp,
                                     lineHeight = 17.sp
                                 )
+                                SwitchRow(
+                                    title = "Large Buffer on Cellular",
+                                    subtitle = "Buffer full episodes and Watch Next on cellular data; off uses a 64 MB buffer on cellular",
+                                    checked = settings.allowLargeCellularBuffer,
+                                    onCheckedChange = {
+                                        settingsStore.setAllowLargeCellularBuffer(it)
+                                        showStatus(
+                                            if (it) "Cellular Buffer: Full Episode" else "Cellular Buffer: 64 MB"
+                                        )
+                                    }
+                                )
                             }
                         }
                     }
@@ -471,6 +484,48 @@ fun SettingsScreen(
                                         fontSize = 13.sp,
                                         lineHeight = 18.sp,
                                         fontWeight = FontWeight.Medium
+                                    )
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = "Video Cache Limit",
+                                        color = palette.textSecondary,
+                                        fontSize = 13.sp,
+                                        lineHeight = 17.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    val cacheLimitRows = remember(themeCols) {
+                                        VideoCacheLimit.entries.chunked(if (themeCols >= 4) 4 else 2)
+                                    }
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        cacheLimitRows.forEach { rowLimits ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                rowLimits.forEach { limit ->
+                                                    OptionChip(
+                                                        label = limit.label,
+                                                        selected = settings.videoCacheLimit == limit,
+                                                        onClick = {
+                                                            settingsStore.setVideoCacheLimit(limit)
+                                                            scope.launch {
+                                                                onUpdateVideoCacheLimit(limit)
+                                                                cacheSummary = onGetCacheSummary()
+                                                                showStatus("Video Cache: ${limit.label}")
+                                                            }
+                                                        },
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = "Disk lookahead cache for instant scrubbing & tunnel/VPN handoffs (always keeps at least 1.5 GB free)",
+                                        color = palette.textMuted,
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.sp
                                     )
                                 }
                                 ActionButton(

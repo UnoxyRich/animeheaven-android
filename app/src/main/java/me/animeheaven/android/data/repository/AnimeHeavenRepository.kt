@@ -86,7 +86,8 @@ class AnimeHeavenRepository(
     private val database: AppDatabase,
     private val snapshotDir: File? = null,
     private val multilingualSearchResolver: MultilingualSearchResolver? = null,
-    private val multilingualSearchEnabled: () -> Boolean = { true }
+    private val multilingualSearchEnabled: () -> Boolean = { true },
+    private val networkGenerationProvider: () -> Long = { 0L }
 ) {
     private val bookmarkDao = database.bookmarkDao()
     private val watchProgressDao = database.watchProgressDao()
@@ -100,6 +101,7 @@ class AnimeHeavenRepository(
     private val persistLock = Any()
     @Volatile private var cacheGeneration = 0L
     @Volatile private var clearingCache = false
+    @Volatile private var gateValidAfterMs = 0L
 
     @Volatile
     private var cachedHomeFeed: CachedEntry<HomeFeed>? = null
@@ -122,7 +124,18 @@ class AnimeHeavenRepository(
 
     fun isCachedStreamStale(episodeKey: String): Boolean {
         val entry = cachedStreams[episodeKey] ?: return true
-        return entry.isStale(TTL_GATE_MS)
+        return entry.fetchedAt < gateValidAfterMs || entry.isStale(TTL_GATE_MS)
+    }
+
+    fun onNetworkRouteChanged() {
+        invalidateAllGateStreamsMemory()
+    }
+
+    fun invalidateAllGateStreamsMemory() {
+        gateValidAfterMs = System.currentTimeMillis()
+        cachedStreams.transformValues { _, entry ->
+            if (entry.fetchedAt > 0L) entry.copy(fetchedAt = 0L) else entry
+        }
     }
 
     fun peekSavedProgress(episodeKey: String): WatchProgressEntity? = progressByEpisode[episodeKey]
@@ -923,8 +936,9 @@ class AnimeHeavenRepository(
         }
 
         val generation = cacheGeneration
+        val netGen = networkGenerationProvider()
         runCatchingCancellable {
-            val html = requestCoalescer.getOrFetch("$generation:$cacheKey", networkFetch)
+            val html = requestCoalescer.getOrFetch("$generation:$netGen:$cacheKey", networkFetch)
             val parsed = withContext(Dispatchers.Default) { parser(html) }
             val fetchedAt = System.currentTimeMillis()
             if (!clearingCache && generation == cacheGeneration) memoryPut(CachedEntry(parsed, fetchedAt))
@@ -953,13 +967,16 @@ class AnimeHeavenRepository(
         deserializer: ((String) -> T?)? = null
     ): T {
         val now = System.currentTimeMillis()
+        val isGateKey = cacheKey.startsWith("gate:")
         if (!forceRefresh) {
             val mem = memoryGet()
-            if (mem != null && !mem.isStale(softTtlMs, now)) {
+            val memValidForRoute = !isGateKey || (mem != null && mem.fetchedAt >= gateValidAfterMs)
+            if (mem != null && memValidForRoute && !mem.isStale(softTtlMs, now)) {
                 return mem.value
             }
             val dbRow = withContext(Dispatchers.IO) { webCacheDao.get(cacheKey) }
-            if (dbRow != null && (now - dbRow.fetchedAt) < softTtlMs) {
+            val dbValidForRoute = !isGateKey || (dbRow != null && dbRow.fetchedAt >= gateValidAfterMs)
+            if (dbRow != null && dbValidForRoute && (now - dbRow.fetchedAt) < softTtlMs) {
                 val parsed = withContext(Dispatchers.Default) {
                     decodeDbRow(dbRow, deserializer, parser)
                 }
@@ -971,8 +988,14 @@ class AnimeHeavenRepository(
         }
 
         val generation = cacheGeneration
+        val netGen = networkGenerationProvider()
+        val coalescerKey = if (forceRefresh && isGateKey) {
+            "$generation:$netGen:fresh:$cacheKey"
+        } else {
+            "$generation:$netGen:$cacheKey"
+        }
         return try {
-            val html = requestCoalescer.getOrFetch("$generation:$cacheKey", networkFetch)
+            val html = requestCoalescer.getOrFetch(coalescerKey, networkFetch)
             val parsed = withContext(Dispatchers.Default) { parser(html) }
             val fetchedAt = System.currentTimeMillis()
             if (!clearingCache && generation == cacheGeneration) memoryPut(CachedEntry(parsed, fetchedAt))

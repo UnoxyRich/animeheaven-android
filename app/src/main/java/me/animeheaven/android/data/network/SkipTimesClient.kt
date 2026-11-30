@@ -34,7 +34,8 @@ data class SkipSegment(
 @Immutable
 data class EpisodeSkipTimes(
     val op: SkipSegment? = null,
-    val ed: SkipSegment? = null
+    val ed: SkipSegment? = null,
+    val failedTransiently: Boolean = false
 )
 
 object SkipTimesParser {
@@ -179,6 +180,12 @@ class SkipTimesClient(
         }
     }
 
+    private sealed interface MalIdResolution {
+        data class Found(val id: Int) : MalIdResolution
+        data object ConfirmedMiss : MalIdResolution
+        data object TransientFailure : MalIdResolution
+    }
+
     suspend fun fetchSkipTimes(animeTitle: String, episodeNumber: Int): EpisodeSkipTimes {
         if (animeTitle.isBlank() || episodeNumber <= 0) return EpisodeSkipTimes()
         val normalized = animeTitle.trim().lowercase()
@@ -186,8 +193,11 @@ class SkipTimesClient(
         skipTimesMemCache[memKey]?.let { return it }
 
         return runCatchingCancellable {
-            val malId = resolveMalIdCoalesced(animeTitle, normalized)
-                ?: return EpisodeSkipTimes()
+            val malId = when (val resolved = resolveMalIdCoalesced(animeTitle, normalized)) {
+                is MalIdResolution.Found -> resolved.id
+                MalIdResolution.ConfirmedMiss -> return EpisodeSkipTimes()
+                MalIdResolution.TransientFailure -> return EpisodeSkipTimes(failedTransiently = true)
+            }
             val cacheKey = "aniskip:$malId:$episodeNumber"
             val now = System.currentTimeMillis()
             val cachedRow = withContext(Dispatchers.IO) { webCacheDao?.get(cacheKey) }
@@ -224,16 +234,19 @@ class SkipTimesClient(
                     skipTimesMemCache[memKey] = empty
                     return empty
                 }
-                else -> EpisodeSkipTimes()
+                else -> EpisodeSkipTimes(failedTransiently = true)
             }
-        }.getOrDefault(EpisodeSkipTimes())
+        }.getOrElse { EpisodeSkipTimes(failedTransiently = true) }
     }
 
-    private suspend fun resolveMalIdCoalesced(rawTitle: String, normalized: String): Int? {
-        if (artworkResolver != null) return artworkResolver.resolveMalId(rawTitle)
+    private suspend fun resolveMalIdCoalesced(rawTitle: String, normalized: String): MalIdResolution {
+        if (artworkResolver != null) {
+            val id = artworkResolver.resolveMalId(rawTitle)
+            return if (id != null && id > 0) MalIdResolution.Found(id) else MalIdResolution.TransientFailure
+        }
         val memCached = malIdCache[normalized]
         if (memCached != null) {
-            return if (memCached > 0) memCached else null
+            return if (memCached > 0) MalIdResolution.Found(memCached) else MalIdResolution.ConfirmedMiss
         }
 
         val deferred = inFlightMalIds.computeIfAbsent(normalized) {
@@ -242,13 +255,18 @@ class SkipTimesClient(
             }
         }
         deferred.invokeOnCompletion { inFlightMalIds.remove(normalized, deferred) }
-        return deferred.await()
+        val resolved = deferred.await()
+        return when {
+            resolved != null && resolved > 0 -> MalIdResolution.Found(resolved)
+            resolved == -1 -> MalIdResolution.ConfirmedMiss
+            else -> MalIdResolution.TransientFailure
+        }
     }
 
     private suspend fun resolveMalIdInternal(rawTitle: String, normalized: String): Int? {
         val memCached = malIdCache[normalized]
         if (memCached != null) {
-            return if (memCached > 0) memCached else null
+            return memCached
         }
 
         val dbKey = "anilist:$normalized"
@@ -257,7 +275,7 @@ class SkipTimesClient(
         if (dbCached != null && now - dbCached.fetchedAt < ANILIST_TTL_MS) {
             val id = dbCached.payload.toIntOrNull() ?: -1
             malIdCache[normalized] = id
-            return if (id > 0) id else null
+            return id
         }
 
         val escapedTitle = escapeJsonString(rawTitle.trim())
@@ -275,7 +293,7 @@ class SkipTimesClient(
         } ?: return null
         malIdCache[normalized] = storedVal
         webCacheDao?.upsert(WebCacheEntity(dbKey, storedVal.toString(), now))
-        return storedVal.takeIf { it > 0 }
+        return storedVal
     }
 
     private fun escapeJsonString(raw: String): String = buildString(raw.length) {

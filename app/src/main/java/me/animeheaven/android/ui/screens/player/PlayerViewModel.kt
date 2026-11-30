@@ -17,6 +17,7 @@ import me.animeheaven.android.data.cache.VideoCacheManager
 import me.animeheaven.android.data.local.AppSettingsStore
 import me.animeheaven.android.data.model.EpisodeStream
 import me.animeheaven.android.data.network.EpisodeSkipTimes
+import me.animeheaven.android.data.network.NetworkPolicy
 import me.animeheaven.android.data.network.SkipTimesClient
 import me.animeheaven.android.data.network.SkipTimesParser
 import me.animeheaven.android.data.repository.AnimeHeavenRepository
@@ -61,7 +62,10 @@ data class PreparedNextEpisode(
 @Immutable
 data class PlayerUiState(
     val isLoading: Boolean = true,
+    val isReconnecting: Boolean = false,
+    val statusBanner: String? = null,
     val errorMessage: String? = null,
+    val reloadNonce: Int = 0,
     val stream: EpisodeStream? = null,
     val mirrorState: MirrorQueueState = MirrorQueueState(),
     val activeCacheKey: String? = null,
@@ -86,13 +90,24 @@ class PlayerViewModel(
     initialCoverUrl: String,
     private val progressScope: CoroutineScope,
     private val videoCacheManager: VideoCacheManager? = null,
-    private val preloader: AnimePreloader? = null
+    private val preloader: AnimePreloader? = null,
+    private val networkPolicy: NetworkPolicy? = null,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) : ViewModel() {
 
     private var skipTimesJob: Job? = null
     private var loadEpisodeJob: Job? = null
+    private var refreshMirrorsInPlaceJob: Job? = null
     private var requestedEpisodeKey = initialEpisodeKey
     private var attemptedFreshGate: Boolean = false
+    private var lastFreshGateAttemptAtMs: Long = 0L
+    private var lastKnownPositionMs: Long = 0L
+    private var hasKnownPlaybackPosition = false
+
+    private fun rememberPlaybackPosition(positionMs: Long) {
+        lastKnownPositionMs = positionMs.coerceAtLeast(0L)
+        hasKnownPlaybackPosition = true
+    }
     private var mirrorAttemptStartedAtMs: Long = 0L
     private var hasRecordedStartForAttempt: Boolean = false
     private var hasPreloadedNextForEpisode: Boolean = false
@@ -102,10 +117,14 @@ class PlayerViewModel(
     private data class ProgressSave(val key: String, val position: Long, val duration: Long, val watched: Boolean)
     private var lastProgressSave: ProgressSave? = null
 
+    internal val hasAttemptedFreshGate: Boolean
+        get() = attemptedFreshGate
+
     private val _uiState: MutableStateFlow<PlayerUiState>
     val uiState: StateFlow<PlayerUiState>
 
     init {
+        preloader?.setActivePlayerEpisode(initialEpisodeKey)
         val warmState = buildWarmStateIfAvailable(
             episodeKey = initialEpisodeKey,
             baseAnimeId = initialAnimeId,
@@ -113,6 +132,7 @@ class PlayerViewModel(
             baseCoverUrl = initialCoverUrl,
             resumeOverrideMs = null
         )
+        if (warmState != null) rememberPlaybackPosition(warmState.initialResumePositionMs)
         _uiState = MutableStateFlow(
             warmState ?: PlayerUiState(
                 animeId = initialAnimeId,
@@ -122,14 +142,53 @@ class PlayerViewModel(
         )
         uiState = _uiState.asStateFlow()
 
+        observeNetworkTransitions()
+
         if (warmState != null) {
-            mirrorAttemptStartedAtMs = System.currentTimeMillis()
+            mirrorAttemptStartedAtMs = clockMs()
             val warmStream = warmState.stream!!
             videoCacheManager?.probeMirrorsInBackground(warmStream.videoSources)
             fetchSkipTimesAsync(warmState.animeTitle, warmStream.episodeLabel, warmStream.episodeKey)
             refreshStaleGateInBackgroundIfNeeded(warmStream.episodeKey, warmState.animeId)
         } else {
             loadEpisode(initialEpisodeKey)
+        }
+    }
+
+    fun currentNetworkGeneration(): Long = networkPolicy?.currentGeneration ?: 0L
+
+    private fun observeNetworkTransitions() {
+        val policy = networkPolicy ?: return
+        viewModelScope.launch {
+            policy.transitions.collect { transition ->
+                val snapshot = _uiState.value
+                val epKey = snapshot.stream?.episodeKey ?: requestedEpisodeKey
+                if (transition.snapshot.isOnline && (transition.cameOnline || transition.routeChanged) &&
+                    (snapshot.isReconnecting || snapshot.errorMessage != null)
+                ) {
+                    if (epKey.isNotBlank()) {
+                        val resumePos = lastKnownPositionMs.takeIf { hasKnownPlaybackPosition }
+                            ?: snapshot.initialResumePositionMs.takeIf { it > 0L }
+                        loadEpisode(
+                            episodeKey = epKey,
+                            forceRefreshGate = true,
+                            resumeOverrideMs = resumePos
+                        )
+                    }
+                } else if (transition.routeChanged &&
+                    transition.snapshot.isOnline &&
+                    snapshot.stream != null &&
+                    !snapshot.isLoading &&
+                    snapshot.errorMessage == null
+                ) {
+                    refreshMirrorsInPlace(snapshot.stream.episodeKey, snapshot.animeId)
+                }
+
+                if (transition.snapshot.isOnline && !snapshot.skipTimesResolved && snapshot.stream != null) {
+                    val title = snapshot.animeTitle.ifBlank { snapshot.stream.animeTitle }
+                    fetchSkipTimesAsync(title, snapshot.stream.episodeLabel, snapshot.stream.episodeKey)
+                }
+            }
         }
     }
 
@@ -159,6 +218,8 @@ class PlayerViewModel(
         val resolvedAnimeId = cachedStream.animeId?.takeIf { it.isNotBlank() } ?: baseAnimeId
         return PlayerUiState(
             isLoading = false,
+            isReconnecting = false,
+            statusBanner = null,
             errorMessage = null,
             stream = cachedStream,
             mirrorState = MirrorQueueState(sources = ranked),
@@ -177,7 +238,16 @@ class PlayerViewModel(
 
     private fun refreshStaleGateInBackgroundIfNeeded(episodeKey: String, animeId: String) {
         if (!repository.isCachedStreamStale(episodeKey)) return
-        viewModelScope.launch {
+        refreshMirrorsInPlace(episodeKey, animeId)
+    }
+
+    fun refreshMirrorsInPlace(
+        episodeKey: String = _uiState.value.stream?.episodeKey ?: requestedEpisodeKey,
+        animeId: String = _uiState.value.animeId
+    ) {
+        if (episodeKey.isBlank()) return
+        refreshMirrorsInPlaceJob?.cancel()
+        refreshMirrorsInPlaceJob = viewModelScope.launch {
             runCatchingCancellable {
                 val fresh = repository.resolveEpisodeStream(
                     episodeKey = episodeKey,
@@ -186,6 +256,80 @@ class PlayerViewModel(
                 )
                 if (fresh.videoSources.isNotEmpty()) {
                     videoCacheManager?.probeMirrorsInBackground(fresh.videoSources)
+                    applyFreshMirrorsInPlace(episodeKey, fresh)
+                }
+            }
+        }
+    }
+
+    internal fun applyFreshMirrorsInPlace(episodeKey: String, fresh: EpisodeStream) {
+        if (fresh.videoSources.isEmpty()) return
+        val snapshot = _uiState.value
+        if (snapshot.stream?.episodeKey != episodeKey) return
+
+        val ranked = videoCacheManager?.mirrorHealthTracker?.rankMirrors(fresh.videoSources)
+            ?: fresh.videoSources
+        videoCacheManager?.updateActiveBoosterMirrors(episodeKey, ranked)
+
+        val hadPreparedNext = snapshot.preparedNextEpisode != null
+        _uiState.update { state ->
+            if (state.stream?.episodeKey != episodeKey) return@update state
+            if (state.isReconnecting) {
+                val primaryUrl = ranked.first()
+                val nextCacheKey = videoCacheManager?.resolveCacheKey(episodeKey, primaryUrl) ?: primaryUrl
+                val resumePos = lastKnownPositionMs.takeIf { hasKnownPlaybackPosition } ?: state.initialResumePositionMs
+                state.copy(
+                    isReconnecting = false,
+                    statusBanner = null,
+                    errorMessage = null,
+                    reloadNonce = state.reloadNonce + 1,
+                    stream = fresh,
+                    mirrorState = MirrorQueueState(sources = ranked, activeIndex = 0, exhausted = false),
+                    activeCacheKey = nextCacheKey,
+                    initialResumePositionMs = resumePos,
+                    preparedNextEpisode = null
+                )
+            } else {
+                val activeUrl = state.mirrorState.currentUrl
+                val mergedSources = if (!activeUrl.isNullOrBlank()) {
+                    buildList(ranked.size + 1) {
+                        add(activeUrl)
+                        for (url in ranked) {
+                            if (url != activeUrl) add(url)
+                        }
+                    }
+                } else {
+                    ranked
+                }
+                state.copy(
+                    stream = fresh,
+                    mirrorState = MirrorQueueState(sources = mergedSources, activeIndex = 0, exhausted = false),
+                    preparedNextEpisode = null
+                )
+            }
+        }
+
+        if (hadPreparedNext) {
+            val nextKey = fresh.nextEpisodeKey
+            if (!nextKey.isNullOrBlank()) {
+                val title = _uiState.value.animeTitle.ifBlank { fresh.animeTitle }
+                val aId = _uiState.value.animeId.ifBlank { fresh.animeId.orEmpty() }.ifBlank { null }
+                if (hasEscalatedNextEpisode) {
+                    preloader?.escalateNextEpisodeBuffer(
+                        nextEpisodeKey = nextKey,
+                        animeId = aId,
+                        animeTitle = title,
+                        nextEpisodeLabel = fresh.nextEpisodeLabel,
+                        onPrepared = ::onNextEpisodePrepared
+                    )
+                } else {
+                    preloader?.preloadNextEpisode(
+                        nextEpisodeKey = nextKey,
+                        animeId = aId,
+                        animeTitle = title,
+                        nextEpisodeLabel = fresh.nextEpisodeLabel,
+                        onPrepared = ::onNextEpisodePrepared
+                    )
                 }
             }
         }
@@ -196,14 +340,26 @@ class PlayerViewModel(
         forceRefreshGate: Boolean = false,
         resumeOverrideMs: Long? = null
     ) {
+        val isSwitchingEpisode = requestedEpisodeKey != episodeKey
         requestedEpisodeKey = episodeKey
+        preloader?.setActivePlayerEpisode(episodeKey)
+        if (isSwitchingEpisode) {
+            lastKnownPositionMs = resumeOverrideMs?.coerceAtLeast(0L) ?: 0L
+            hasKnownPlaybackPosition = resumeOverrideMs != null
+        } else if (resumeOverrideMs != null) {
+            rememberPlaybackPosition(resumeOverrideMs)
+        }
         val currentState = _uiState.value
         attemptedFreshGate = forceRefreshGate
+        if (forceRefreshGate) {
+            lastFreshGateAttemptAtMs = clockMs()
+        }
         hasRecordedStartForAttempt = false
         hasPreloadedNextForEpisode = false
         hasEscalatedNextEpisode = false
         videoCacheManager?.stopPlaybackBooster()
         skipTimesJob?.cancel()
+        refreshMirrorsInPlaceJob?.cancel()
         loadEpisodeJob?.cancel()
 
         if (!forceRefreshGate) {
@@ -215,8 +371,9 @@ class PlayerViewModel(
                 resumeOverrideMs = resumeOverrideMs
             )
             if (warmState != null) {
-                mirrorAttemptStartedAtMs = System.currentTimeMillis()
-                _uiState.value = warmState
+                mirrorAttemptStartedAtMs = clockMs()
+                rememberPlaybackPosition(warmState.initialResumePositionMs)
+                _uiState.value = warmState.copy(reloadNonce = currentState.reloadNonce + 1)
                 val warmStream = warmState.stream!!
                 videoCacheManager?.probeMirrorsInBackground(warmStream.videoSources)
                 fetchSkipTimesAsync(warmState.animeTitle, warmStream.episodeLabel, warmStream.episodeKey)
@@ -230,6 +387,8 @@ class PlayerViewModel(
             _uiState.update {
                 it.copy(
                     isLoading = true,
+                    isReconnecting = false,
+                    statusBanner = null,
                     errorMessage = null,
                     mirrorState = MirrorQueueState(),
                     activeCacheKey = null,
@@ -275,9 +434,12 @@ class PlayerViewModel(
                 coroutineContext.ensureActive()
                 val (knownDurMs, diskWarm) = durAndWarm
                 if (stream.videoSources.isEmpty()) {
+                    setPlaybackBufferingActive(false)
                     _uiState.update {
                         it.copy(
                             isLoading = false,
+                            isReconnecting = false,
+                            statusBanner = null,
                             stream = stream,
                             errorMessage = "No playable video mirrors found for this episode.",
                             skipTimesResolved = true
@@ -296,11 +458,15 @@ class PlayerViewModel(
                         ?: 0L
                     val isWarm = diskWarm ||
                         videoCacheManager?.hasPlayableHotWindow(stream.episodeKey, cacheKey, resumeMs, finalDurMs) == true
-                    mirrorAttemptStartedAtMs = System.currentTimeMillis()
+                    mirrorAttemptStartedAtMs = clockMs()
                     hasRecordedStartForAttempt = false
+                    rememberPlaybackPosition(resumeMs)
                     _uiState.update {
                         it.copy(
                             isLoading = false,
+                            isReconnecting = false,
+                            statusBanner = null,
+                            reloadNonce = if (forceRefreshGate) it.reloadNonce + 1 else it.reloadNonce,
                             stream = stream,
                             animeId = stream.animeId?.takeIf { id -> id.isNotBlank() } ?: it.animeId,
                             animeTitle = resolvedTitle,
@@ -318,12 +484,25 @@ class PlayerViewModel(
             }.onFailure { err ->
                 coroutineContext.ensureActive()
                 setPlaybackBufferingActive(false)
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        errorMessage = err.message ?: "Failed to load episode stream",
-                        skipTimesResolved = true
-                    )
+                if (networkPolicy?.isInHandoffOrOffline == true) {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            isReconnecting = true,
+                            statusBanner = "Waiting for network…",
+                            errorMessage = null
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            isReconnecting = false,
+                            statusBanner = null,
+                            errorMessage = err.message ?: "Failed to load episode stream",
+                            skipTimesResolved = true
+                        )
+                    }
                 }
             }
         }
@@ -340,12 +519,16 @@ class PlayerViewModel(
         videoCacheManager?.markEpisodeCompleted(oldEpKey, oldCacheKey)
 
         requestedEpisodeKey = next.episodeKey
+        preloader?.setActivePlayerEpisode(next.episodeKey)
+        rememberPlaybackPosition(0L)
         attemptedFreshGate = false
+        lastFreshGateAttemptAtMs = 0L
         hasRecordedStartForAttempt = false
         hasPreloadedNextForEpisode = false
         hasEscalatedNextEpisode = false
-        mirrorAttemptStartedAtMs = System.currentTimeMillis()
+        mirrorAttemptStartedAtMs = clockMs()
         skipTimesJob?.cancel()
+        refreshMirrorsInPlaceJob?.cancel()
         loadEpisodeJob?.cancel()
 
         val resolvedTitle = next.stream.animeTitle.ifBlank { snapshot.animeTitle }
@@ -353,6 +536,8 @@ class PlayerViewModel(
         _uiState.update {
             it.copy(
                 isLoading = false,
+                isReconnecting = false,
+                statusBanner = null,
                 errorMessage = null,
                 stream = next.stream,
                 animeId = next.stream.animeId?.takeIf { id -> id.isNotBlank() } ?: it.animeId,
@@ -363,11 +548,11 @@ class PlayerViewModel(
                 initialDurationMs = next.durationMs,
                 isDiskCacheWarm = true,
                 skipTimes = next.skipTimes,
-                skipTimesResolved = hasSkip,
+                skipTimesResolved = hasSkip && !next.skipTimes.failedTransiently,
                 preparedNextEpisode = null
             )
         }
-        if (!hasSkip) {
+        if (!hasSkip || next.skipTimes.failedTransiently) {
             fetchSkipTimesAsync(resolvedTitle, next.stream.episodeLabel, next.episodeKey)
         }
         return next
@@ -406,23 +591,63 @@ class PlayerViewModel(
             }
             if (_uiState.value.stream?.episodeKey == episodeKey) {
                 _uiState.update {
-                    it.copy(skipTimes = result, skipTimesResolved = true)
+                    if (result.failedTransiently) {
+                        it.copy(skipTimesResolved = false)
+                    } else {
+                        it.copy(skipTimes = result, skipTimesResolved = true)
+                    }
                 }
             }
         }
     }
 
-    fun onMirrorPlaybackError(currentPositionMs: Long) {
+    private fun canAttemptFreshGate(nowMs: Long = clockMs()): Boolean {
+        if (!attemptedFreshGate) {
+            return lastFreshGateAttemptAtMs == 0L || (nowMs - lastFreshGateAttemptAtMs) >= FRESH_GATE_COOLDOWN_MS
+        }
+        return (nowMs - lastFreshGateAttemptAtMs) >= FRESH_GATE_COOLDOWN_MS
+    }
+
+    fun onMirrorPlaybackError(
+        currentPositionMs: Long,
+        @Suppress("UNUSED_PARAMETER") errorCode: Int = 0,
+        isHttpAuthOrExpired: Boolean = false
+    ) {
+        val safePos = currentPositionMs.coerceAtLeast(0L)
+        rememberPlaybackPosition(safePos)
         videoCacheManager?.stopPlaybackBooster()
         val snapshot = _uiState.value
-        if (snapshot.isLoading || snapshot.mirrorState.exhausted || snapshot.mirrorState.currentUrl == null) return
+        if (snapshot.isLoading || snapshot.mirrorState.currentUrl == null) return
+
+        // Never poison mirrors or throw fatal errors while switching networks / offline
+        if (networkPolicy?.isInHandoffOrOffline == true) {
+            _uiState.update { state ->
+                state.copy(
+                    isReconnecting = true,
+                    statusBanner = "Waiting for network…",
+                    errorMessage = null,
+                    initialResumePositionMs = safePos
+                )
+            }
+            return
+        }
+
+        val episodeKey = snapshot.stream?.episodeKey
+        val now = clockMs()
+
+        // HTTP 401/403/410 means IP-bound or expired gate token: refresh gate immediately
+        if (isHttpAuthOrExpired && !episodeKey.isNullOrBlank() && canAttemptFreshGate(now)) {
+            loadEpisode(episodeKey, forceRefreshGate = true, resumeOverrideMs = safePos)
+            return
+        }
+
+        if (snapshot.mirrorState.exhausted) return
         snapshot.mirrorState.currentUrl?.let { failedUrl ->
             videoCacheManager?.mirrorHealthTracker?.recordFailure(failedUrl)
         }
         val nextMirrors = snapshot.mirrorState.advanceOnError()
-        val episodeKey = snapshot.stream?.episodeKey
-        if (nextMirrors.exhausted && !attemptedFreshGate && !episodeKey.isNullOrBlank()) {
-            loadEpisode(episodeKey, forceRefreshGate = true, resumeOverrideMs = currentPositionMs.coerceAtLeast(0L))
+        if (nextMirrors.exhausted && !episodeKey.isNullOrBlank() && canAttemptFreshGate(now)) {
+            loadEpisode(episodeKey, forceRefreshGate = true, resumeOverrideMs = safePos)
             return
         }
 
@@ -431,6 +656,8 @@ class PlayerViewModel(
             if (updated.exhausted) {
                 state.copy(
                     mirrorState = updated,
+                    isReconnecting = false,
+                    statusBanner = null,
                     errorMessage = "All ${updated.totalCount} video mirrors failed to play."
                 )
             } else {
@@ -438,12 +665,14 @@ class PlayerViewModel(
                 val nextCacheKey = nextUrl?.let {
                     videoCacheManager?.resolveCacheKey(state.stream?.episodeKey, it) ?: it
                 }
-                mirrorAttemptStartedAtMs = System.currentTimeMillis()
+                mirrorAttemptStartedAtMs = clockMs()
                 hasRecordedStartForAttempt = false
                 state.copy(
                     mirrorState = updated,
                     activeCacheKey = nextCacheKey,
-                    initialResumePositionMs = currentPositionMs.coerceAtLeast(0L),
+                    initialResumePositionMs = safePos,
+                    isReconnecting = false,
+                    statusBanner = null,
                     errorMessage = null
                 )
             }
@@ -452,14 +681,18 @@ class PlayerViewModel(
 
     fun onPlaybackStarted() {
         setPlaybackBufferingActive(false)
+        attemptedFreshGate = false
         val state = _uiState.value
+        if (state.isReconnecting || state.statusBanner != null) {
+            _uiState.update { it.copy(isReconnecting = false, statusBanner = null) }
+        }
 
         if (!hasRecordedStartForAttempt) {
             hasRecordedStartForAttempt = true
             val activeUrl = state.mirrorState.currentUrl
             if (!activeUrl.isNullOrBlank()) {
                 val latencyMs = if (mirrorAttemptStartedAtMs > 0L) {
-                    (System.currentTimeMillis() - mirrorAttemptStartedAtMs).coerceIn(1L, 15_000L)
+                    (clockMs() - mirrorAttemptStartedAtMs).coerceIn(1L, 15_000L)
                 } else {
                     100L
                 }
@@ -529,7 +762,30 @@ class PlayerViewModel(
         )
     }
 
+    fun ensureStreamingBoostRunning(
+        activeUrl: String,
+        activeCacheKey: String,
+        initialPositionMs: Long,
+        initialDurationMs: Long
+    ) {
+        val state = _uiState.value
+        val sources = state.mirrorState.sources.ifEmpty { listOf(activeUrl) }
+        val opEndMs = state.skipTimes.op?.endMs
+            ?: (settingsStore.settings.value.skipOpSeconds * 1000L)
+        val resolvedDuration = initialDurationMs.takeIf { it > 0L } ?: state.initialDurationMs
+        videoCacheManager?.ensurePlaybackBoosterRunning(
+            activeUrl = activeUrl,
+            allSources = sources,
+            initialPositionMs = initialPositionMs,
+            initialDurationMs = resolvedDuration,
+            opEndMs = opEndMs,
+            episodeKey = state.stream?.episodeKey,
+            explicitCacheKey = activeCacheKey
+        )
+    }
+
     fun updateBoosterProgress(positionMs: Long, durationMs: Long, bufferedMs: Long = positionMs) {
+        rememberPlaybackPosition(positionMs)
         val state = _uiState.value
         val opEndMs = state.skipTimes.op?.endMs
             ?: (settingsStore.settings.value.skipOpSeconds * 1000L)
@@ -542,19 +798,80 @@ class PlayerViewModel(
     }
 
     fun onBufferingStallDetected(currentPositionMs: Long) {
+        val safePos = currentPositionMs.coerceAtLeast(0L)
+        rememberPlaybackPosition(safePos)
         val snapshot = _uiState.value
-        if (snapshot.mirrorState.totalCount <= 1) return
-        onMirrorPlaybackError(currentPositionMs)
+        if (snapshot.isLoading) return
+
+        if (networkPolicy?.isInHandoffOrOffline == true) {
+            _uiState.update {
+                it.copy(
+                    isReconnecting = true,
+                    statusBanner = "Reconnecting…",
+                    initialResumePositionMs = safePos
+                )
+            }
+            return
+        }
+
+        if (snapshot.mirrorState.totalCount <= 1 || snapshot.mirrorState.exhausted) {
+            runCatching { videoCacheManager?.videoHttpClient?.connectionPool?.evictAll() }
+            val epKey = snapshot.stream?.episodeKey ?: requestedEpisodeKey
+            if (epKey.isNotBlank() && canAttemptFreshGate()) {
+                loadEpisode(epKey, forceRefreshGate = true, resumeOverrideMs = safePos)
+            } else if (!snapshot.mirrorState.currentUrl.isNullOrBlank()) {
+                _uiState.update {
+                    it.copy(
+                        reloadNonce = it.reloadNonce + 1,
+                        initialResumePositionMs = safePos,
+                        isReconnecting = false,
+                        statusBanner = null,
+                        errorMessage = null
+                    )
+                }
+            }
+            return
+        }
+        onMirrorPlaybackError(safePos)
+    }
+
+    fun recoverOnForegroundReturn(
+        currentPositionMs: Long,
+        routeChangedWhileStopped: Boolean,
+        elapsedBgMs: Long
+    ) {
+        val safePos = currentPositionMs.coerceAtLeast(0L)
+        rememberPlaybackPosition(safePos)
+        val snapshot = _uiState.value
+        val epKey = snapshot.stream?.episodeKey ?: requestedEpisodeKey
+        if (epKey.isBlank()) return
+
+        if (snapshot.isReconnecting || snapshot.errorMessage != null) {
+            if (networkPolicy?.isInHandoffOrOffline == true) return
+            loadEpisode(
+                episodeKey = epKey,
+                forceRefreshGate = true,
+                resumeOverrideMs = safePos
+            )
+            return
+        }
+
+        if (routeChangedWhileStopped || elapsedBgMs >= LONG_BACKGROUND_REFRESH_MS) {
+            refreshMirrorsInPlace(epKey, snapshot.animeId)
+        }
     }
 
     override fun onCleared() {
         stopStreamingBoost()
         setPlaybackBufferingActive(false)
+        preloader?.setActivePlayerEpisode(null)
         super.onCleared()
     }
 
     fun switchMirrorManually(currentPositionMs: Long) {
-        mirrorAttemptStartedAtMs = System.currentTimeMillis()
+        val safePos = currentPositionMs.coerceAtLeast(0L)
+        rememberPlaybackPosition(safePos)
+        mirrorAttemptStartedAtMs = clockMs()
         hasRecordedStartForAttempt = false
         _uiState.update { state ->
             val nextMirrors = state.mirrorState.cycleManual()
@@ -565,14 +882,18 @@ class PlayerViewModel(
             state.copy(
                 mirrorState = nextMirrors,
                 activeCacheKey = nextCacheKey,
-                initialResumePositionMs = currentPositionMs,
+                initialResumePositionMs = safePos,
+                isReconnecting = false,
+                statusBanner = null,
                 errorMessage = null
             )
         }
     }
 
     fun retryCurrentEpisode() {
-        loadEpisode(requestedEpisodeKey, forceRefreshGate = true)
+        val resumePos = lastKnownPositionMs.takeIf { hasKnownPlaybackPosition }
+            ?: _uiState.value.initialResumePositionMs.takeIf { it > 0L }
+        loadEpisode(requestedEpisodeKey, forceRefreshGate = true, resumeOverrideMs = resumePos)
     }
 
     fun persistProgress(
@@ -585,9 +906,11 @@ class PlayerViewModel(
         val animeId = state.animeId.ifBlank { stream.animeId.orEmpty() }
         if (animeId.isBlank() || durationMs <= 0L) return
         val position = positionMs.coerceIn(0L, durationMs)
-        if (!forceWatched && lastProgressSave?.let {
-                it.key == stream.episodeKey && it.watched && it.position == position && it.duration == durationMs
-            } == true) return
+        rememberPlaybackPosition(position)
+        val alreadySavedWatched = lastProgressSave?.let {
+            it.key == stream.episodeKey && it.watched && it.position == position && it.duration == durationMs
+        } == true
+        if (!forceWatched && alreadySavedWatched) return
         val save = ProgressSave(stream.episodeKey, position, durationMs, forceWatched)
         if (lastProgressSave == save && progressWrite?.isCancelled != true) return
         lastProgressSave = save
@@ -614,5 +937,10 @@ class PlayerViewModel(
                 )
             }.onFailure { android.util.Log.w("PlayerViewModel", "Could not save playback position", it) }
         }
+    }
+
+    companion object {
+        const val FRESH_GATE_COOLDOWN_MS = 10_000L
+        const val LONG_BACKGROUND_REFRESH_MS = 10 * 60_000L
     }
 }

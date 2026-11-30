@@ -19,16 +19,23 @@ enum class PreloadMode(
 ) {
     AGGRESSIVE(
         "Aggressive (Wi-Fi)",
-        "Preload Continue Watching, Home, Bookmarks & instant Watch Next (20 MB) on Wi-Fi (off on cellular)"
+        "Preload Continue Watching, Home, Bookmarks & instant Watch Next (64 MB) on Wi-Fi (off on cellular)"
     ),
     BALANCED(
         "Balanced",
-        "Preload Continue Watching, Hero Banner, Detail & 10 MB Watch Next on Wi-Fi (off on cellular)"
+        "Preload Continue Watching, Hero Banner, Detail & 24 MB Watch Next on Wi-Fi (off on cellular)"
     ),
     DATA_SAVER(
         "Data Saver",
         "Metadata & thumbnails only • zero background video preloading"
     )
+}
+
+enum class VideoCacheLimit(val label: String, val fixedBytes: Long?) {
+    AUTO("Auto (2–4 GB)", null),
+    GB_2("2 GB", 2L * 1024L * 1024L * 1024L),
+    GB_4("4 GB", 4L * 1024L * 1024L * 1024L),
+    GB_8("8 GB", 8L * 1024L * 1024L * 1024L)
 }
 
 enum class AhThemeId(

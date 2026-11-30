@@ -18,6 +18,78 @@ import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import kotlin.math.abs
 
+internal class WarmupPoolRegistry<S : Any>(
+    private val maxEntries: Int = MAX_WARMED_SOURCES,
+    private val resumeToleranceMs: Long = RESUME_TOLERANCE_MS
+) {
+    private data class Entry<S : Any>(
+        val episodeKey: String,
+        val cacheKey: String,
+        val resumePositionMs: Long,
+        val source: S
+    )
+
+    private val lock = Any()
+    private val entries = LinkedHashMap<String, Entry<S>>(4, 0.75f, true)
+
+    fun hasMatching(episodeKey: String, cacheKey: String, resumePositionMs: Long): Boolean =
+        synchronized(lock) {
+            val existing = entries[episodeKey]
+            existing != null &&
+                existing.cacheKey == cacheKey &&
+                abs(existing.resumePositionMs - resumePositionMs) <= resumeToleranceMs
+        }
+
+    fun put(episodeKey: String, cacheKey: String, resumePositionMs: Long, source: S): List<S> {
+        val evicted = mutableListOf<S>()
+        synchronized(lock) {
+            entries.remove(episodeKey)?.let { evicted.add(it.source) }
+            while (entries.size >= maxEntries) {
+                val oldestKey = entries.keys.firstOrNull() ?: break
+                entries.remove(oldestKey)?.let { evicted.add(it.source) }
+            }
+            entries[episodeKey] = Entry(episodeKey, cacheKey, resumePositionMs.coerceAtLeast(0L), source)
+        }
+        return evicted
+    }
+
+    /**
+     * Removes and returns the matching entry; if an entry existed for [episodeKey] with a different
+     * cache key or resume window, returns `null` as matched and the stale source as second element so
+     * caller can release it.
+     */
+    fun take(episodeKey: String, cacheKey: String, resumePositionMs: Long): Pair<S?, S?> {
+        if (episodeKey.isBlank()) return null to null
+        val entry = synchronized(lock) { entries.remove(episodeKey) } ?: return null to null
+        val matches = entry.cacheKey == cacheKey &&
+            abs(entry.resumePositionMs - resumePositionMs) <= resumeToleranceMs
+        return if (matches) entry.source to null else null to entry.source
+    }
+
+    fun removeByEpisode(episodeKey: String): S? =
+        synchronized(lock) { entries.remove(episodeKey)?.source }
+
+    fun removeBySource(source: S): Boolean = synchronized(lock) {
+        val iter = entries.entries.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().value.source === source) {
+                iter.remove()
+                return@synchronized true
+            }
+        }
+        false
+    }
+
+    fun clearAll(): List<S> = synchronized(lock) {
+        entries.values.map { it.source }.also { entries.clear() }
+    }
+
+    companion object {
+        const val RESUME_TOLERANCE_MS = 5_000L
+        const val MAX_WARMED_SOURCES = 2
+    }
+}
+
 @OptIn(UnstableApi::class)
 class PlayerWarmupPool(
     context: Context,
@@ -30,16 +102,7 @@ class PlayerWarmupPool(
     val playbackLooper: Looper = playbackThread.looper
     private val preloadHandler = Handler(playbackLooper)
 
-    private val lock = Any()
-
-    private data class WarmedEntry(
-        val episodeKey: String,
-        val cacheKey: String,
-        val resumePositionMs: Long,
-        val source: PreloadMediaSource
-    )
-
-    private val entries = LinkedHashMap<String, WarmedEntry>(4, 0.75f, true)
+    private val registry = WarmupPoolRegistry<PreloadMediaSource>()
 
     private val preloadFactory: PreloadMediaSource.Factory by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext)
@@ -66,6 +129,7 @@ class PlayerWarmupPool(
             override fun onUsedByPlayer(mediaSource: PreloadMediaSource) = Unit
 
             override fun onPreloadError(error: PreloadException, mediaSource: PreloadMediaSource) {
+                registry.removeBySource(mediaSource)
                 releaseSourceOnLooper(mediaSource)
             }
         }
@@ -87,15 +151,7 @@ class PlayerWarmupPool(
         resumePositionMs: Long = 0L
     ) {
         if (episodeKey.isBlank() || url.isBlank() || cacheKey.isBlank()) return
-        synchronized(lock) {
-            val existing = entries[episodeKey]
-            if (existing != null &&
-                existing.cacheKey == cacheKey &&
-                abs(existing.resumePositionMs - resumePositionMs) <= RESUME_TOLERANCE_MS
-            ) {
-                return
-            }
-        }
+        if (registry.hasMatching(episodeKey, cacheKey, resumePositionMs)) return
         preloadHandler.post {
             runCatching {
                 val mediaItem = MediaItem.Builder()
@@ -104,15 +160,7 @@ class PlayerWarmupPool(
                     .setCustomCacheKey(cacheKey)
                     .build()
                 val source = preloadFactory.createMediaSource(mediaItem)
-                val evicted = mutableListOf<PreloadMediaSource>()
-                synchronized(lock) {
-                    entries.remove(episodeKey)?.let { evicted.add(it.source) }
-                    while (entries.size >= MAX_WARMED_SOURCES) {
-                        val oldestKey = entries.keys.firstOrNull() ?: break
-                        entries.remove(oldestKey)?.let { evicted.add(it.source) }
-                    }
-                    entries[episodeKey] = WarmedEntry(episodeKey, cacheKey, resumePositionMs.coerceAtLeast(0L), source)
-                }
+                val evicted = registry.put(episodeKey, cacheKey, resumePositionMs.coerceAtLeast(0L), source)
                 evicted.forEach { runCatching { it.releasePreloadMediaSource() } }
                 source.preload(resumePositionMs.coerceAtLeast(0L) * 1000L)
             }
@@ -124,26 +172,20 @@ class PlayerWarmupPool(
         cacheKey: String,
         resumePositionMs: Long
     ): PreloadMediaSource? {
-        if (episodeKey.isBlank()) return null
-        val entry = synchronized(lock) { entries.remove(episodeKey) } ?: return null
-        val matches = entry.cacheKey == cacheKey &&
-            abs(entry.resumePositionMs - resumePositionMs) <= RESUME_TOLERANCE_MS
-        if (matches) {
-            return entry.source
+        val (matched, stale) = registry.take(episodeKey, cacheKey, resumePositionMs)
+        if (stale != null) {
+            releaseSourceOnLooper(stale)
         }
-        releaseSourceOnLooper(entry.source)
-        return null
+        return matched
     }
 
     fun releaseEpisode(episodeKey: String) {
-        val entry = synchronized(lock) { entries.remove(episodeKey) } ?: return
-        releaseSourceOnLooper(entry.source)
+        val source = registry.removeByEpisode(episodeKey) ?: return
+        releaseSourceOnLooper(source)
     }
 
     fun releaseAll() {
-        val toRelease = synchronized(lock) {
-            entries.values.map { it.source }.also { entries.clear() }
-        }
+        val toRelease = registry.clearAll()
         if (toRelease.isNotEmpty()) {
             preloadHandler.post {
                 toRelease.forEach { runCatching { it.releasePreloadMediaSource() } }
@@ -159,7 +201,5 @@ class PlayerWarmupPool(
 
     companion object {
         private const val TARGET_PRELOAD_DURATION_US = 6_000_000L
-        private const val RESUME_TOLERANCE_MS = 5_000L
-        private const val MAX_WARMED_SOURCES = 2
     }
 }
