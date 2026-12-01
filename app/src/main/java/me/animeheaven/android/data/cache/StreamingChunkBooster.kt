@@ -140,7 +140,8 @@ class StreamingChunkBooster(
         estimatedDurationMs: Long,
         opEndMs: Long,
         episodeKey: String? = null,
-        existingIndex: EpisodeVideoIndex? = null
+        existingIndex: EpisodeVideoIndex? = null,
+        pinTierA: Boolean = true
     ): EpisodeVideoIndex? {
         if (mirrors.isEmpty() || totalLength <= 0L || targetBytes <= 0L) return existingIndex
         val rankedMirrors = mirrorHealthTracker?.rankMirrors(mirrors) ?: mirrors
@@ -148,7 +149,9 @@ class StreamingChunkBooster(
 
         val chunk0Len = minOf(CHUNK_SIZE_BYTES, totalLength)
         val chunk0Bytes = ensureChunk0Bytes(cacheKey, rankedMirrors, chunk0Len, totalLength)
-        cacheEvictor?.markHotWindow(cacheKey, 0L, chunk0Len)
+        if (pinTierA) {
+            cacheEvictor?.markHotWindow(cacheKey, 0L, chunk0Len)
+        }
 
         val moovLoc = if (chunk0Bytes != null) {
             Mp4MoovSeekParser.inspectTopLevelBoxes(chunk0Bytes, chunk0Bytes.size, totalLength)
@@ -164,14 +167,16 @@ class StreamingChunkBooster(
                 moovChunks.add(c)
                 c += CHUNK_SIZE_BYTES
             }
-            cacheEvictor?.markHotWindow(cacheKey, firstMoovChunk, moovEnd)
+            if (pinTierA) {
+                cacheEvictor?.markHotWindow(cacheKey, firstMoovChunk, moovEnd)
+            }
         } else if (chunk0Bytes != null && !containsMp4MoovAtom(chunk0Bytes, chunk0Bytes.size)) {
             val tailStart = alignChunkStart((totalLength - 1L).coerceAtLeast(0L))
             for (step in 0 until FALLBACK_TAIL_MOOV_CHUNKS) {
                 val c = tailStart - step * CHUNK_SIZE_BYTES
                 if (c > 0L) moovChunks.add(c)
             }
-            if (moovChunks.isNotEmpty()) {
+            if (pinTierA && moovChunks.isNotEmpty()) {
                 cacheEvictor?.markHotWindow(cacheKey, moovChunks.min(), totalLength)
             }
         }
@@ -214,9 +219,65 @@ class StreamingChunkBooster(
             opEndMs = opEndMs,
             videoIndex = resolvedIndex
         )
-        pinChunkList(cacheKey, chunks, totalLength)
+        if (pinTierA) {
+            pinChunkList(cacheKey, chunks, totalLength)
+        }
         fetchChunksParallel(cacheKey, rankedMirrors, totalLength, chunks)
         return resolvedIndex
+    }
+
+    suspend fun boostSequentialWindow(
+        cacheKey: String,
+        mirrors: List<String>,
+        totalLength: Long,
+        maxBytes: Long,
+        resumePositionMs: Long,
+        estimatedDurationMs: Long,
+        videoIndex: EpisodeVideoIndex? = null,
+        pinTierA: Boolean = true,
+        shouldYield: suspend () -> Boolean = { false }
+    ): Long {
+        if (mirrors.isEmpty() || totalLength <= 0L || maxBytes <= 0L) return 0L
+        val rankedMirrors = mirrorHealthTracker?.rankMirrors(mirrors) ?: mirrors
+        val effectiveDur = when {
+            videoIndex != null && videoIndex.durationMs > 0L -> videoIndex.durationMs
+            estimatedDurationMs > 0L -> estimatedDurationMs
+            else -> 0L
+        }
+        val startOffset = if (resumePositionMs > 10_000L && effectiveDur > 0L) {
+            alignChunkStart(resolveByteOffset(videoIndex, resumePositionMs, effectiveDur, totalLength))
+        } else {
+            0L
+        }
+        val windowEnd = minOf(totalLength, startOffset + maxBytes)
+        if (pinTierA) {
+            cacheEvictor?.markHotWindow(cacheKey, 0L, minOf(CHUNK_SIZE_BYTES, totalLength))
+            val pinCap = networkPolicy?.activeStreamingPinAheadBytes(lowRamDevice = false) ?: (128L * 1024L * 1024L)
+            cacheEvictor?.markHotWindow(cacheKey, startOffset, minOf(windowEnd, startOffset + pinCap))
+        }
+
+        val allChunks = ArrayList<Long>()
+        var cursor = startOffset
+        while (cursor < windowEnd) {
+            allChunks.add(cursor)
+            cursor += CHUNK_SIZE_BYTES
+        }
+        val missing = allChunks.filter { chunkStart ->
+            val len = minOf(CHUNK_SIZE_BYTES, totalLength - chunkStart)
+            !isChunkCached(cacheKey, chunkStart, len)
+        }
+        var idx = 0
+        val batchSize = 2
+        while (idx < missing.size) {
+            if (shouldYield()) break
+            val end = minOf(missing.size, idx + batchSize)
+            val batch = missing.subList(idx, end)
+            idx = end
+            fetchChunksParallel(cacheKey, rankedMirrors, totalLength, batch)
+        }
+        return runCatching {
+            simpleCache.getCachedBytes(cacheKey, startOffset, windowEnd - startOffset)
+        }.getOrDefault(0L)
     }
 
     private suspend fun ensureChunk0Bytes(

@@ -282,13 +282,20 @@ class NetworkResilienceTest {
         assertEquals(32L * mb, policy.activeStreamingPinAheadBytes(lowRamDevice = false))
         assertEquals(2, policy.activeStreamingWorkers(distinctHosts = 3))
         assertEquals(0L, policy.nextEpisodeEscalatedBytes())
+        assertFalse(policy.shouldPreloadVideo())
+        assertEquals(0L, policy.continueVideoBytes(0))
+        assertEquals(0L, policy.backgroundContinuousBufferBytes())
 
-        // Flip "Large Buffer on Cellular" ON: restores full-episode 512 MB + 64 MB Watch Next
+        // Flip "Large Buffer on Cellular" ON: restores full-episode 512 MB + 64 MB Watch Next + startup budgets
         allowCellularLarge = true
         assertEquals(512L * mb, policy.activeStreamingAheadWindowBytes(lowRamDevice = false))
         assertEquals(128L * mb, policy.activeStreamingPinAheadBytes(lowRamDevice = false))
         assertEquals(4, policy.activeStreamingWorkers(distinctHosts = 3))
         assertEquals(64L * mb, policy.nextEpisodeEscalatedBytes())
+        assertTrue(policy.shouldPreloadVideo())
+        assertEquals(8L * mb, policy.continueVideoBytes(0))
+        assertEquals(128L * mb, policy.backgroundContinuousBufferBytes())
+        assertTrue(policy.awaitInitialPath(timeoutMs = 100L).isOnline)
     }
 
     @Test

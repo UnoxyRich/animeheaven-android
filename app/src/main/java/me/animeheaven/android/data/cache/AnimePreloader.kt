@@ -201,7 +201,7 @@ class AnimePreloader(
             // Invalidate pre-switch episode stream warm set so fresh gate URLs are fetched on demand
             warmedEpisodeStreams.clear()
         }
-        if (transition.becameUnmetered || (transition.cameOnline && !transition.snapshot.isMetered)) {
+        if (transition.becameUnmetered || (transition.cameOnline && (!transition.snapshot.isMetered || allowCellular))) {
             onUnmeteredNetworkAvailable()
         } else if (transition.cameOnline && transition.snapshot.isOnline) {
             scope.launch(allowCellularOverride = true) {
@@ -405,7 +405,8 @@ class AnimePreloader(
                         animeId = card.id,
                         videoBytes = vBytes,
                         highPriority = false,
-                        paced = true
+                        paced = true,
+                        pinTierA = false
                     )
                 }
 
@@ -416,12 +417,17 @@ class AnimePreloader(
                         animeId = card.id,
                         videoBytes = vBytes,
                         highPriority = false,
-                        paced = true
+                        paced = true,
+                        pinTierA = false
                     )
                 }
             }
 
             warmCatalogTabsInBackground(feed)
+
+            if (topContinue != null) {
+                runBackgroundContinuousBoost(topContinue)
+            }
         }
     }
 
@@ -756,7 +762,8 @@ class AnimePreloader(
         videoBytes: Long,
         highPriority: Boolean,
         warmMediaSource: Boolean = false,
-        paced: Boolean = false
+        paced: Boolean = false,
+        pinTierA: Boolean = true
     ) {
         if (!preloadAllowed() || animeId.isBlank()) return
         val detail = repository.peekCachedDetail(animeId)
@@ -774,7 +781,8 @@ class AnimePreloader(
             estimatedDurationMs = target.durationMs,
             highPriority = highPriority,
             warmMediaSource = warmMediaSource,
-            paced = paced
+            paced = paced,
+            pinTierA = pinTierA
         )
     }
 
@@ -823,7 +831,8 @@ class AnimePreloader(
         highPriority: Boolean = true,
         warmMediaSource: Boolean = false,
         paced: Boolean = false,
-        allowCellularOverride: Boolean = false
+        allowCellularOverride: Boolean = false,
+        pinTierA: Boolean = true
     ): PreparedEpisodeWarmup? {
         val allowed = if (allowCellularOverride) {
             networkPolicy?.shouldPreloadNextEpisode() != false
@@ -832,6 +841,38 @@ class AnimePreloader(
         }
         if (episodeKey.isBlank() || !allowed) return null
         val effectiveVideoBytes = if (videoPreloadAllowed(allowCellularOverride)) videoBytes else 0L
+
+        val vcmCheck = videoCacheManagerProvider()
+        val cachedStream = repository.peekCachedStream(episodeKey)
+        if (effectiveVideoBytes > 0L && cachedStream != null && cachedStream.videoSources.isNotEmpty() && !warmMediaSource) {
+            val primary = vcmCheck.mirrorHealthTracker.rankMirrors(cachedStream.videoSources).firstOrNull()
+            if (primary != null) {
+                val win = vcmCheck.cachedBytesInTargetWindow(
+                    episodeKey = episodeKey,
+                    fallbackUrl = primary,
+                    targetBytes = effectiveVideoBytes,
+                    resumePositionMs = resumePositionMs,
+                    estimatedDurationMs = estimatedDurationMs
+                )
+                if (win != null && win.hasPlayableHead && win.cachedBytes >= win.windowBytes) {
+                    if (pinTierA) {
+                        vcmCheck.ensureHotWindowPinned(
+                            episodeKey = episodeKey,
+                            cacheKey = win.cacheKey,
+                            resumePositionMs = resumePositionMs,
+                            estimatedDurationMs = estimatedDurationMs,
+                            targetBytes = effectiveVideoBytes
+                        )
+                    }
+                    warmedVideoBytesByEpisode.merge(episodeKey, effectiveVideoBytes) { old, incoming ->
+                        maxOf(old, incoming)
+                    }
+                    warmedEpisodeStreams.add(episodeKey)
+                    return buildPreparedSnapshotIfWarm(episodeKey, resumePositionMs, estimatedDurationMs)
+                }
+            }
+        }
+
         val alreadyWarmedBytes = warmedVideoBytesByEpisode[episodeKey] ?: 0L
         val firstEpisodeWarm = warmedEpisodeStreams.add(episodeKey)
         val needsMoreVideo = effectiveVideoBytes > alreadyWarmedBytes
@@ -839,7 +880,7 @@ class AnimePreloader(
             return buildPreparedSnapshotIfWarm(episodeKey, resumePositionMs, estimatedDurationMs)
         }
 
-        val stream = repository.peekCachedStream(episodeKey)?.takeIf {
+        val stream = cachedStream?.takeIf {
             !repository.isCachedStreamStale(episodeKey) && it.videoSources.isNotEmpty()
         } ?: run {
             if (!highPriority) awaitOriginBackoffIfNeeded()
@@ -890,7 +931,8 @@ class AnimePreloader(
                         resumePositionMs = resumePositionMs,
                         estimatedDurationMs = durMs,
                         opEndMs = opEndMs,
-                        episodeKey = episodeKey
+                        episodeKey = episodeKey,
+                        pinTierA = pinTierA
                     )
                     if (readyCacheKey != null) {
                         warmedVideoBytesByEpisode.merge(episodeKey, effectiveVideoBytes) { old, incoming ->
@@ -952,6 +994,65 @@ class AnimePreloader(
             skipTimes = EpisodeSkipTimes(),
             durationMs = dur
         )
+    }
+
+    private suspend fun runBackgroundContinuousBoost(topContinue: ContinueWatchingItem) {
+        if (suspended || !videoPreloadAllowed()) return
+        val rollCap = networkPolicy?.backgroundContinuousBufferBytes() ?: (128L * 1024L * 1024L)
+        if (rollCap <= 0L) return
+
+        val vcm = videoCacheManagerProvider()
+        val cwStream = repository.peekCachedStream(topContinue.targetEpisodeKey)
+        if (cwStream != null && cwStream.videoSources.isNotEmpty()) {
+            val durMs = topContinue.durationMs.takeIf { it > 0L } ?: DEFAULT_EP_DURATION_MS
+            vcm.boostSequentialWindow(
+                episodeKey = topContinue.targetEpisodeKey,
+                allSources = cwStream.videoSources,
+                maxBytes = rollCap,
+                resumePositionMs = topContinue.resumePositionMs,
+                estimatedDurationMs = durMs,
+                pinTierA = true,
+                shouldYield = {
+                    yieldIfUserActive()
+                    suspended || !videoPreloadAllowed()
+                }
+            )
+        }
+
+        if (suspended || !videoPreloadAllowed(allowCellularOverride = true)) return
+        val nextRollCap = networkPolicy?.backgroundWatchNextContinuousBufferBytes() ?: (64L * 1024L * 1024L)
+        val nextEpKey = cwStream?.nextEpisodeKey?.takeIf { it.isNotBlank() } ?: return
+        if (nextRollCap <= 0L) return
+
+        yieldIfUserActive()
+        if (suspended) return
+        val nextWarmup = preloadEpisodeBundle(
+            episodeKey = nextEpKey,
+            animeId = topContinue.animeId,
+            animeTitle = topContinue.animeTitle,
+            episodeLabel = cwStream.nextEpisodeLabel.orEmpty(),
+            videoBytes = networkPolicy?.nextEpisodeInitialBytes() ?: (4L * 1024L * 1024L),
+            resumePositionMs = 0L,
+            estimatedDurationMs = DEFAULT_EP_DURATION_MS,
+            highPriority = false,
+            allowCellularOverride = true,
+            pinTierA = true
+        )
+        val nextStream = nextWarmup?.stream ?: repository.peekCachedStream(nextEpKey)
+        if (nextStream != null && nextStream.videoSources.isNotEmpty()) {
+            vcm.boostSequentialWindow(
+                episodeKey = nextEpKey,
+                allSources = nextStream.videoSources,
+                maxBytes = nextRollCap,
+                resumePositionMs = 0L,
+                estimatedDurationMs = nextWarmup?.durationMs?.takeIf { it > 0L } ?: DEFAULT_EP_DURATION_MS,
+                pinTierA = true,
+                shouldYield = {
+                    yieldIfUserActive()
+                    suspended || !videoPreloadAllowed(allowCellularOverride = true)
+                }
+            )
+        }
     }
 
     suspend fun <T> withoutPreloading(block: suspend () -> T): T {

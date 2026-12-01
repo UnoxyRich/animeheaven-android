@@ -171,6 +171,12 @@ class NetworkPolicy internal constructor(
 
     private val _onlineReadyFlow = MutableStateFlow(initialSnap.isOnline)
 
+    private val _initialPathReady = MutableStateFlow(
+        connectivityManager == null ||
+            initialSnapshotOverride != null ||
+            initialSnap.networkHandle != NO_NETWORK_HANDLE
+    )
+
     private val _isUnmeteredFlow = MutableStateFlow(initialSnap.isOnline && !initialSnap.isMetered)
     val isUnmeteredFlow: StateFlow<Boolean> = _isUnmeteredFlow.asStateFlow()
 
@@ -407,6 +413,7 @@ class NetworkPolicy internal constructor(
 
             _snapshotFlow.value = nextSnap
             _onlineReadyFlow.value = true
+            _initialPathReady.value = true
             _isUnmeteredFlow.value = !nextSnap.isMetered
             if (cameOnline || routeChanged) {
                 _onlineRecoveryTick.value = _onlineRecoveryTick.value + 1L
@@ -490,6 +497,7 @@ class NetworkPolicy internal constructor(
             cachedMetered = isMetered
             _snapshotFlow.value = nextSnap
             _onlineReadyFlow.value = true
+            _initialPathReady.value = true
             _isUnmeteredFlow.value = !isMetered
 
             if (cameOnline || routeChanged) {
@@ -515,6 +523,7 @@ class NetworkPolicy internal constructor(
         var transitionToEmit: NetworkTransition? = null
         var newGenerationForDns: Long? = null
         synchronized(stateLock) {
+            _initialPathReady.value = true
             if (activeNetworkId != NO_NETWORK_HANDLE && activeNetworkId != networkId) return
             val prev = _snapshotFlow.value
             if (!prev.isOnline) return
@@ -550,6 +559,7 @@ class NetworkPolicy internal constructor(
 
     internal fun onNetworkLostInternal(networkId: Long) {
         synchronized(stateLock) {
+            _initialPathReady.value = true
             if (activeNetworkId != NO_NETWORK_HANDLE && activeNetworkId != networkId) return
             isTransitioning = true
             _onlineReadyFlow.value = false
@@ -680,6 +690,14 @@ class NetworkPolicy internal constructor(
         return lp.dnsServers.hashCode() * 31 + (lp.interfaceName?.hashCode() ?: 0)
     }
 
+    suspend fun awaitInitialPath(timeoutMs: Long = 1_500L): NetworkSnapshot {
+        if (_initialPathReady.value || timeoutMs <= 0L) return _snapshotFlow.value
+        withTimeoutOrNull(timeoutMs) {
+            _initialPathReady.first { it }
+        }
+        return _snapshotFlow.value
+    }
+
     suspend fun awaitOnline(timeoutMs: Long): Boolean {
         if (_onlineReadyFlow.value && _snapshotFlow.value.isOnline) return true
         if (timeoutMs <= 0L) return _onlineReadyFlow.value && _snapshotFlow.value.isOnline
@@ -720,7 +738,7 @@ class NetworkPolicy internal constructor(
     }
 
     fun effectivePreloadMode(): PreloadMode =
-        resolvePreloadMode(preloadModeProvider(), isMeteredNetwork())
+        resolvePreloadMode(preloadModeProvider(), isMeteredNetwork() && !allowLargeCellularBufferProvider())
 
     private fun effectiveNextEpisodeMode(): PreloadMode {
         val configured = preloadModeProvider()
@@ -846,6 +864,24 @@ class NetworkPolicy internal constructor(
         PreloadMode.AGGRESSIVE -> 64L * MB
         PreloadMode.BALANCED -> 24L * MB
         PreloadMode.DATA_SAVER -> 0L
+    }
+
+    fun backgroundContinuousBufferBytes(): Long {
+        if (!shouldPreloadVideo()) return 0L
+        return when (effectivePreloadMode()) {
+            PreloadMode.AGGRESSIVE -> 128L * MB
+            PreloadMode.BALANCED -> 32L * MB
+            PreloadMode.DATA_SAVER -> 0L
+        }
+    }
+
+    fun backgroundWatchNextContinuousBufferBytes(): Long {
+        if (!shouldPreloadNextEpisode()) return 0L
+        return when (effectiveNextEpisodeMode()) {
+            PreloadMode.AGGRESSIVE -> 64L * MB
+            PreloadMode.BALANCED -> 24L * MB
+            PreloadMode.DATA_SAVER -> 0L
+        }
     }
 
     companion object {
